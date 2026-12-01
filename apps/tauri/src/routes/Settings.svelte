@@ -18,7 +18,9 @@
   import RestoreDialog from "../lib/RestoreDialog.svelte";
   import {
     backUp,
+    dataInventory,
     deleteEverything,
+    type DataGroup,
     pickAndPreviewBackup,
     type RestoreSummary,
   } from "../lib/dataActions";
@@ -175,8 +177,11 @@
     restoreSummary = null;
     flashConfirm("Restored — your data’s back");
   }
-  function openDelete(e: MouseEvent) {
+  // What the warning lists — read from the data manifest, never hand-written.
+  let erased: DataGroup[] = [];
+  async function openDelete(e: MouseEvent) {
     (e.currentTarget as HTMLElement | null)?.focus();
+    erased = await dataInventory().catch(() => []);
     deleteOpen = true;
   }
   // "Back up now" inside the delete modal removes its own button (the guardrail
@@ -187,11 +192,10 @@
   }
 
   async function confirmDelete() {
-    // Erases all on-device learning + history and resets Corrections to off —
-    // the engine echoes corrections://state (which flips the toggle) when done.
-    await deleteEverything();
-    lastBackup = null;
+    // On success the app reloads into onboarding, so only a failure returns here.
+    const r = await deleteEverything();
     deleteOpen = false;
+    if (!r.ok) flashConfirm("Nothing was erased — please try again");
   }
 </script>
 
@@ -347,10 +351,16 @@
       <i class="ti ti-alert-triangle warn-icon" aria-hidden="true"></i>
       <h2 id="delete-title" class="dlg-title">Delete everything I’ve learned?</h2>
     </div>
+    <p class="dlg-body">This permanently erases everything I keep on this Mac:</p>
+    <ul class="erase-list">
+      {#each erased as g}
+        <li>{g.title}</li>
+      {/each}
+      <li>Your name and setup choices</li>
+    </ul>
     <p class="dlg-body">
-      This permanently erases everything I’ve learned — every pattern and your days of history — and
-      turns Corrections back off. You’ll start fresh, like the first time you opened the app. This
-      can’t be undone.
+      You’ll start again like the first time you opened the app. Backup files you saved yourself stay
+      where you put them, and they contain your words. This can’t be undone.
     </p>
     <div class="guardrail">
       {#if lastBackup}
@@ -374,6 +384,18 @@
 {/if}
 
 <style>
+  .erase-list {
+    columns: 2;
+    column-gap: 1.2rem;
+    margin: 0.5rem 0;
+    padding-left: 1.1rem;
+    font-size: 0.88rem;
+    line-height: 1.6;
+  }
+  .erase-list li {
+    break-inside: avoid;
+  }
+
   /* ---- observing strip ---- */
   .observe {
     display: flex;

@@ -133,10 +133,12 @@ fn privacy_page_no_longer_claims_no_log_of_what_you_write() {
         "stale privacy claim still present"
     );
     assert!(
-        app.contains(
-            "keep no log of your sentences — only a quiet 14-day note of the words you slip on and what you did, so I can show your progress."
-        ),
-        "approved privacy wording missing"
+        app.contains("keep no log of your sentences.") && app.contains("dataInventory"),
+        "privacy wording / manifest list missing"
+    );
+    assert!(
+        !app.contains("keep no log of your sentences — only"),
+        "stale claim: the progress note is not the only place words are kept"
     );
 }
 

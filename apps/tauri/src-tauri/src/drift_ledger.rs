@@ -115,6 +115,7 @@ impl DriftLedger {
     }
 
     /// Forget everything — Delete everything. Removes the file.
+    #[cfg(test)]
     pub fn reset(&mut self) {
         if let Some(p) = &self.path {
             let _ = std::fs::remove_file(p);

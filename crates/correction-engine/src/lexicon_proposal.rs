@@ -280,6 +280,9 @@ pub fn load_learned_state(path: &std::path::Path) -> LearnedState {
             LearnedState { words: f.words, pinned: f.pinned, removed: f.removed, os_taught: f.os_taught }
         }
         Ok(f) => {
+            if f.version > LEARNED_LEXICON_FILE_VERSION {
+                crate::persist::freeze(path);
+            }
             crate::persist::quarantine_corrupt(
                 path,
                 format!("learned_lexicon version {} unsupported", f.version),
@@ -745,7 +748,7 @@ impl LexiconProposer {
         // resolver matches it against the anchor span — so clean HERE, at the point
         // a word becomes a lexicon key.
         let word = clean_learned_word(&record.original_text);
-        if word.is_empty() {
+        if word.is_empty() || crate::word_pattern::is_blocked_word(&word) {
             return ProposalUpdate::empty();
         }
         // Tombstone: a word the user removed is never silently re-learned.
@@ -3290,9 +3293,16 @@ mod tests {
     }
 
     #[test]
-    fn wrong_version_file_is_quarantined() {
+    fn newer_version_file_is_left_in_place_and_an_unknown_old_one_is_quarantined() {
+        // Newer: untouched and unwritable (quarantined files expire; this must not).
         let path = scratch_path("version");
-        std::fs::write(&path, br#"{"version": 999, "words": []}"#).unwrap();
+        let newer = br#"{"version": 999, "words": []}"#;
+        std::fs::write(&path, newer).unwrap();
+        assert!(load_learned_lexicon(&path).is_empty());
+        assert!(save_learned_state(&path, &LearnedState::default()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), newer);
+        crate::persist::unfreeze(&path);
+        std::fs::write(&path, br#"{"version": 0, "words": []}"#).unwrap();
         assert!(load_learned_lexicon(&path).is_empty());
         assert!(!path.exists());
     }

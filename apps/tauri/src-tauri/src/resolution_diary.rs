@@ -38,6 +38,7 @@
 //!
 //! The engine task is the **sole writer**; the UI reads via [`read_summary`].
 
+use correction_engine::is_blocked_word;
 use correction_engine::persist::durable_write;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -510,6 +511,9 @@ impl ResolutionDiary {
         // A legitimately-skipped pair is not a "decided" resolution (same guard the
         // pattern store uses), so it can't make the reconcile cry wolf.
         if typed.is_empty() || target.is_empty() || typed == target {
+            return None;
+        }
+        if is_blocked_word(&typed) || is_blocked_word(&target) {
             return None;
         }
         self.decided += 1;
