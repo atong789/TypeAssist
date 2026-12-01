@@ -47,7 +47,7 @@ use behavioural_model::{BehaviouralModel, InputEvent, OutboundCommand};
 use crate::rhythm_store::{self, RHYTHM_FILE};
 use correction_engine::{
     classify_slip, decide, has_motor_evidence, is_blocked_word, measure_token_motor, normalize_word,
-    ranked_known_candidates, score_candidates, should_log, target_is_recordable, AnchorTracker,
+    ranked_known_candidates, score_candidates, should_log, target_is_recordable, AnchorState, AnchorTracker,
     Confidence, ConfidenceTier, DecisionLedger, DecisionOutcome, GuessLedger, Lexicon,
     LexiconProposer, MotorLedger, MotorMap, ObserveReport, Outcome, OutcomeEvent, OutcomeResolver,
     PatternReadiness, ScoredCandidate, SlipClass, SpellingVariant, StabilityReport, Token,
@@ -571,9 +571,13 @@ fn reset_line_for_caret_move<R: Runtime>(
     caret: &mut usize,
     anchors: &mut AnchorTracker,
     last_correction: &mut Option<LastCorrection>,
+    motor_ledger: &MotorLedger,
+    tally: &mut DailyTally,
+    funnel: &mut Funnel,
     trigger: &str,
 ) {
     tracing::info!("LINE_RESET trigger={trigger}");
+    count_words_before_clear(anchors, line_buf, motor_ledger, tally, funnel);
     tokenizer.reset_line();
     line_buf.clear();
     line_dwells.clear();
@@ -1343,6 +1347,10 @@ struct Funnel {
     space_accepted: u64,
     space_drops_suspected: u64,
     /// Session start (ms since epoch), stamped at task spawn.
+    /// Words still waiting for a verdict when their line was cleared, and how
+    /// many of those were intact and counted toward the day.
+    clear_unverdicted: u64,
+    clear_counted: u64,
     session_started_ms: u64,
 }
 
@@ -1394,6 +1402,7 @@ impl Funnel {
              corr_sug: {}, corr_oth: {}, abandoned: {}}}, c_motor_observations: {{kept: {}, \
              slip: {}}}, c_motor_saves: {}, c_word_patterns: {{observed: {}, skipped: {}}}, \
              c_word_pattern_saves: {}, c_corrections: {{applied: {}, undone: {}}}, \
+             c_line_clear_words: {{unverdicted: {}, counted: {}}}, \
              c_competitor_deferred: {}, c_dead_zone_suppressed: {}, \
              c_weld_suppressed: {}, c_space: {{observed: {}, accepted: {}, \
              drops_suspected: {}}}, c_outcomes_events_vs_recorded: {{shown: {}/{}, accepted: {}/{}, \
@@ -1416,6 +1425,8 @@ impl Funnel {
             self.word_pattern_saves,
             self.corrections_applied,
             self.corrections_undone,
+            self.clear_unverdicted,
+            self.clear_counted,
             self.competitor_deferred,
             self.dead_zone_suppressed,
             self.weld_suppressed,
@@ -2753,6 +2764,37 @@ fn flush_motor_map(
         Err(e) => {
             tracing::warn!("motor map flush save failed: {e}");
             false
+        }
+    }
+}
+
+/// Call before dropping the line's anchors: once they are gone, a word still
+/// waiting for its verdict never gets one. Those still intact were typed, so
+/// they count toward the day; every one is reported (Principle #7). Learning is
+/// deliberately untouched — a click may mean the user is going back to fix a
+/// word, so it must not be taught as correct.
+fn count_words_before_clear(
+    anchors: &AnchorTracker,
+    line_buf: &[char],
+    motor_ledger: &MotorLedger,
+    tally: &mut DailyTally,
+    funnel: &mut Funnel,
+) {
+    for record in motor_ledger.iter() {
+        if record.outcome != Outcome::Pending {
+            continue;
+        }
+        let Some(anchor) = anchors.anchors().iter().find(|a| a.id == record.anchor_id) else {
+            continue; // cleared earlier, and counted then
+        };
+        funnel.clear_unverdicted += 1;
+        let intact = matches!(anchor.state, AnchorState::Tracking)
+            && line_buf
+                .get(anchor.start..anchor.end)
+                .is_some_and(|s| s.iter().copied().eq(record.original_text.chars()));
+        if intact {
+            funnel.clear_counted += 1;
+            tally.add_word();
         }
     }
 }
@@ -4552,6 +4594,9 @@ pub fn spawn<R: Runtime>(
                                 &mut caret,
                                 &mut anchors,
                                 &mut last_correction,
+                                &motor_ledger,
+                                &mut tally,
+                                &mut funnel,
                                 trigger,
                             );
                             // Watch Dog re-arm: an app/focus change means a
@@ -4668,6 +4713,13 @@ pub fn spawn<R: Runtime>(
                             // The tap's echo of our injection is dropped, so the
                             // engine never sees the text change — reset the line.
                             rhythm.interrupt();
+                            count_words_before_clear(
+                                &anchors,
+                                &line_buf,
+                                &motor_ledger,
+                                &mut tally,
+                                &mut funnel,
+                            );
                             tokenizer.reset_line();
                             line_buf.clear();
                             line_dwells.clear();
@@ -5084,6 +5136,9 @@ pub fn spawn<R: Runtime>(
                                         &mut caret,
                                         &mut anchors,
                                         &mut last_correction,
+                                        &motor_ledger,
+                                        &mut tally,
+                                        &mut funnel,
                                         "updown",
                                     );
                                 } else {
@@ -5176,6 +5231,13 @@ pub fn spawn<R: Runtime>(
                                                     &mut funnel,
                                                 );
                                             }
+                                            count_words_before_clear(
+                                                &anchors,
+                                                &line_buf,
+                                                &motor_ledger,
+                                                &mut tally,
+                                                &mut funnel,
+                                            );
                                             line_buf.clear();
                                             line_dwells.clear();
                                             caret = 0;
@@ -5645,6 +5707,13 @@ pub fn spawn<R: Runtime>(
                                         // string): nothing reaches the ledger
                                         // because no token is sealed here.
                                         rhythm.interrupt();
+                                        count_words_before_clear(
+                                            &anchors,
+                                            &line_buf,
+                                            &motor_ledger,
+                                            &mut tally,
+                                            &mut funnel,
+                                        );
                                         tokenizer.reset_line();
                                         line_buf.clear();
                                         line_dwells.clear();
@@ -5875,6 +5944,13 @@ pub fn spawn<R: Runtime>(
                                     caret,
                                 );
                                 rhythm.interrupt();
+                                count_words_before_clear(
+                                    &anchors,
+                                    &line_buf,
+                                    &motor_ledger,
+                                    &mut tally,
+                                    &mut funnel,
+                                );
                                 tokenizer.reset_line();
                                 line_buf.clear();
                                 line_dwells.clear();
@@ -6293,6 +6369,13 @@ pub fn spawn<R: Runtime>(
                             LINE_IDLE_RESET_MS
                         );
                         rhythm.interrupt();
+                        count_words_before_clear(
+                            &anchors,
+                            &line_buf,
+                            &motor_ledger,
+                            &mut tally,
+                            &mut funnel,
+                        );
                         tokenizer.reset_line();
                         line_buf.clear();
                         line_dwells.clear();
@@ -6707,6 +6790,108 @@ pub(crate) mod timing_hooks {
     /// Drive the real motor-map writer on its real cadence.
     pub(crate) fn flush_motor(map: &mut MotorMap, path: &Path, now: u64, last: &mut u64) -> bool {
         flush_motor_map(map, Some(path), now, last)
+    }
+}
+
+#[cfg(test)]
+mod word_count_lock {
+    use super::*;
+
+    #[derive(Default)]
+    struct Line {
+        anchors: AnchorTracker,
+        buf: Vec<char>,
+        ledger: MotorLedger,
+    }
+
+    impl Line {
+        /// Type each word and its space, sealing it as the engine does.
+        fn typed(words: &[&str]) -> Self {
+            let mut line = Self::default();
+            for word in words {
+                let start = line.buf.len();
+                for c in word.chars().chain([' ']) {
+                    line.anchors.apply_insert(line.buf.len(), c);
+                    line.buf.push(c);
+                }
+                let end = start + word.chars().count();
+                let id = line.anchors.try_register(start, end, word).unwrap();
+                line.ledger.append(0, id, (*word).to_string());
+            }
+            line
+        }
+
+        fn clear(&mut self, tally: &mut DailyTally, funnel: &mut Funnel) {
+            count_words_before_clear(&self.anchors, &self.buf, &self.ledger, tally, funnel);
+            self.anchors.clear();
+            self.buf.clear();
+        }
+    }
+
+    fn counters() -> (DailyTally, Funnel) {
+        (DailyTally::new((2026, 12, 1)), Funnel::new(0))
+    }
+
+    #[test]
+    fn words_waiting_for_a_verdict_are_counted_when_the_line_clears() {
+        let (mut tally, mut funnel) = counters();
+        let mut line = Line::typed(&["this", "is", "a", "true", "test"]);
+        line.clear(&mut tally, &mut funnel);
+        assert_eq!(tally.words, 5);
+        assert_eq!((funnel.clear_unverdicted, funnel.clear_counted), (5, 5));
+        // Nothing is counted twice, and nothing is learned from it.
+        line.clear(&mut tally, &mut funnel);
+        assert_eq!(tally.words, 5);
+        assert_eq!(tally.slips, 0);
+        assert!(line.ledger.iter().all(|r| r.outcome == Outcome::Pending));
+        assert_eq!((funnel.v_kept, funnel.motor_kept, funnel.motor_slip), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_word_that_already_has_a_verdict_is_not_counted_again() {
+        let (mut tally, mut funnel) = counters();
+        let mut line = Line::typed(&["done", "waiting"]);
+        let first = line.ledger.iter().next().unwrap().id;
+        line.ledger.resolve_outcome(first, Outcome::Kept);
+        tally.add_word();
+        line.clear(&mut tally, &mut funnel);
+        assert_eq!(tally.words, 2);
+        assert_eq!((funnel.clear_unverdicted, funnel.clear_counted), (1, 1));
+    }
+
+    #[test]
+    fn an_edited_word_is_reported_as_discarded_but_not_counted() {
+        let (mut tally, mut funnel) = counters();
+        let mut line = Line::typed(&["half", "whole"]);
+        line.buf[0] = 'c';
+        line.clear(&mut tally, &mut funnel);
+        assert_eq!(tally.words, 1);
+        assert_eq!((funnel.clear_unverdicted, funnel.clear_counted), (2, 1));
+    }
+
+    /// Every place that drops the anchors counts first, while the line is still
+    /// there. Delete everything is the one exception: it erases the count.
+    #[test]
+    fn every_line_clear_counts_first() {
+        let source = include_str!("engine.rs");
+        let live = &source[..source.find("mod word_count_lock").unwrap()];
+        let mut checked = 0;
+        for (at, _) in live.match_indices("anchors.clear();") {
+            let before = &live[..at];
+            let wiped = before.rfind("line_buf.clear();").unwrap();
+            if before[wiped.saturating_sub(700)..wiped].contains("rhythm = Rhythm::default();") {
+                continue;
+            }
+            let counted = before
+                .rfind("count_words_before_clear(")
+                .unwrap_or_else(|| panic!("a clear with no count"));
+            assert!(
+                counted < wiped && wiped - counted < 700,
+                "a line clear at byte {at} drops words uncounted"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 6, "the set of line clears changed");
     }
 }
 
