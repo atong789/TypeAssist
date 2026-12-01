@@ -21,6 +21,9 @@ enum InputEvent {
     /// Isolated Shift tap — the accept gesture for a correction suggestion.
     /// Content-free. See `InputEvent::ShiftTap` in `events.rs`.
     case shiftTap(timestampMs: UInt64)
+    /// One ended Shift press: how long, and whether it was a tap or why not.
+    /// Content-free. See `InputEvent::ShiftPress` in `events.rs`.
+    case shiftPress(ShiftTapDetector.Press)
     case permissionRequired
     case ready
     case shutdown
@@ -153,6 +156,15 @@ final class Bridge {
             payload = ["type": "backspace", "timestamp_ms": ts]
         case let .shiftTap(ts):
             payload = ["type": "shift_tap", "timestamp_ms": ts]
+        case let .shiftPress(press):
+            var report: [String: Any] = [
+                "type": "shift_press",
+                "seq": press.seq,
+                "held_ms": press.heldMs,
+                "result": press.result.rawValue,
+            ]
+            if let after = press.cancelledAfterMs { report["cancelled_after_ms"] = after }
+            payload = report
         case .permissionRequired:
             payload = ["type": "permission_required"]
         case .ready:

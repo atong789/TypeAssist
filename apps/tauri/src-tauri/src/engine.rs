@@ -44,6 +44,7 @@ use crate::teach;
 use behavioural_model::rhythm::Rhythm;
 use behavioural_model::{BehaviouralModel, InputEvent, OutboundCommand};
 
+use crate::accept_taps::{self, Close, TapLedger, Verdict, TAPS_FILE};
 use crate::rhythm_store::{self, RHYTHM_FILE};
 use correction_engine::{
     classify_slip, decide, has_motor_evidence, is_blocked_word, measure_token_motor, normalize_word,
@@ -773,6 +774,8 @@ struct BubbleLedger {
     last_matched_diary_id: Option<String>,
     /// Early space-drift record + reconcile counters (Build 3a).
     drift: DriftLedger,
+    /// What happened to each Shift press near a suggestion.
+    taps: TapLedger,
 }
 
 impl BubbleLedger {
@@ -952,9 +955,11 @@ fn end_pending_bubble<R: Runtime>(
     pending: &mut Option<PendingSuggestion>,
     bubbles: &mut BubbleLedger,
     app: &AppHandle<R>,
+    why: Close,
 ) -> bool {
     match pending.take() {
         Some(ps) => {
+            bubbles.taps.closed(why, now_ms());
             bubbles.end_unaccepted_bubble(
                 ps.word_end.saturating_sub(ps.word_len),
                 &bubble_key(&ps.typed),
@@ -1871,6 +1876,11 @@ fn epoch_ms_from_ymd(y: i64, m: u32, d: u32) -> u64 {
 pub(crate) fn snapshot_date(ms: u64) -> String {
     let (y, m, d) = ymd_from_epoch_ms(ms);
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// The first day the accept record still keeps.
+fn oldest_tap_day(now: u64) -> String {
+    local_date(now.saturating_sub((accept_taps::RETENTION_DAYS - 1) * 86_400_000))
 }
 
 /// The local calendar date, `YYYY-MM-DD`.
@@ -4116,6 +4126,12 @@ pub fn spawn<R: Runtime>(
             BubbleLedger::with_diary(ResolutionDiary::open(typeassist_dir(), now_ms()));
         // Early space-drift (Build 3a): the per-user record + reconcile counters.
         bubbles.drift = DriftLedger::open(typeassist_dir());
+        let taps_path = typeassist_dir().map(|d| d.join(TAPS_FILE));
+        if let Some(path) = taps_path.as_deref() {
+            bubbles.taps = TapLedger::load(path);
+            bubbles.taps.prune(&oldest_tap_day(now_ms()));
+        }
+        let mut last_taps_save_ms: u64 = 0;
         // UK English (v0.3.0): the spelling variant a suggestion should use for a
         // variant word, set from the OS locale by L5 via
         // `EngineControl::SetSpellingVariant`. Defaults to American until L5
@@ -4358,6 +4374,10 @@ pub fn spawn<R: Runtime>(
                         // keystroke means the user is present, so the buffer
                         // is not stale yet.
                         last_text_input_at = Instant::now();
+                        let escape = matches!(&parsed, InputEvent::Key { key, .. } if key == "\u{1b}");
+                        if !escape && bubbles.taps.awaiting_key() {
+                            bubbles.taps.typed(&local_date(now_ms()), now_ms());
+                        }
                     }
                     // QA-15 space-drop reconciliation (observe-only): a space the
                     // engine RECEIVED here is matched against the tap's keyDown
@@ -4619,7 +4639,7 @@ pub fn spawn<R: Runtime>(
                             }
                             // The caret moved off the boundary — a pending bubble
                             // could no longer inject safely. Drop it and hide it.
-                            end_pending_bubble(&mut pending_suggestion, &mut bubbles, &app_handle);
+                            end_pending_bubble(&mut pending_suggestion, &mut bubbles, &app_handle, Close::Caret);
                         }
                         InputEvent::InjectResult { id, status, deleted, reason } => {
                             let Some(flight) = in_flight.take_if(|f| f.id == id) else {
@@ -4642,6 +4662,7 @@ pub fn spawn<R: Runtime>(
                                     let target_key = bubble_key(&ps.target);
                                     let is_drift = ps.span_edit.is_some();
                                     if !injected {
+                                        bubbles.taps.injection_failed(&local_date(now_ms()));
                                         // Never claim a fix that didn't land.
                                         let _ = app_handle.emit(EVT_CORRECTION_DISMISSED, ());
                                         bubbles.end_unaccepted_bubble(
@@ -4693,6 +4714,7 @@ pub fn spawn<R: Runtime>(
                                         continue;
                                     }
                                     funnel.corrections_undone += 1;
+                                    bubbles.taps.undone(&local_date(now_ms()));
                                     if lc.span_edit.is_some() {
                                         bubbles.drift.note_undone();
                                     } else {
@@ -4732,6 +4754,30 @@ pub fn spawn<R: Runtime>(
                                 anchor_emit_payload(&snap, &line_buf),
                             );
                         }
+                        InputEvent::ShiftPress {
+                            seq,
+                            held_ms,
+                            result,
+                            cancelled_after_ms,
+                        } => {
+                            if awaiting_onboarding || input_paused {
+                                continue;
+                            }
+                            let line = bubbles.taps.report(
+                                &local_date(now_ms()),
+                                seq,
+                                held_ms,
+                                result,
+                                cancelled_after_ms,
+                                now_ms(),
+                            );
+                            if let (Some(line), Some(dir)) = (line, typeassist_dir()) {
+                                crate::debug_logging::append(
+                                    &dir.join(crate::debug_logging::BUBBLE_LOG),
+                                    &line,
+                                );
+                            }
+                        }
                         InputEvent::ShiftTap { .. } => {
                             // M3 bubble ACCEPT — an isolated Shift tap applies the
                             // pending suggestion. This is the ONLY path that
@@ -4740,7 +4786,15 @@ pub fn spawn<R: Runtime>(
                             // word boundary), so the deferred delete+retype lands
                             // in the right place. No suggestion → a bare Shift is a
                             // harmless no-op.
+                            if awaiting_onboarding {
+                                continue;
+                            }
+                            if pending_suggestion.is_none() {
+                                bubbles.taps.tap(Verdict::NoSuggestion, now_ms());
+                            }
                             if let Some(ps) = pending_suggestion.take() {
+                                // Stands if the helper cannot be asked to inject.
+                                let mut verdict = Verdict::RefusedSend;
                                 // Bubble scorecard: remember this bubble's slot in case
                                 // the accept doesn't land (noted unaccepted below).
                                 let ended_slot = (
@@ -4803,6 +4857,7 @@ pub fn spawn<R: Runtime>(
                                 // capture-UI permission-revoked path surface Reconnect.
                                 let ax_ok = accessibility_granted();
                                 if !ax_ok {
+                                    verdict = Verdict::RefusedPermission;
                                     tracing::warn!(target: crate::debug_logging::TYPED, 
                                         "CORRECTION_ACCEPT_ABORTED reason=accessibility_revoked typed={:?} target={:?}",
                                         ps.typed,
@@ -4810,6 +4865,7 @@ pub fn spawn<R: Runtime>(
                                     );
                                     let _ = app_handle.emit(EVT_CORRECTION_DISMISSED, ());
                                 } else if !immediate {
+                                    verdict = Verdict::RefusedPosition;
                                     // Anchored accept stays off: it has no length check.
                                     // Stale / beyond-cap / anchored-disabled / model
                                     // mismatch — NEVER inject. A wrong-place edit is
@@ -4859,6 +4915,7 @@ pub fn spawn<R: Runtime>(
                                     ) {
                                         accept_ledger.note_requested();
                                         accepted_ok = true;
+                                        verdict = Verdict::Accepted;
                                         in_flight = Some(InFlight {
                                             id: next_inject_id,
                                             replacement_len,
@@ -4870,6 +4927,11 @@ pub fn spawn<R: Runtime>(
                                 // ACCEPTED counts only a successful injection. An
                                 // aborted / declined / failed accept ended the bubble
                                 // unaccepted — it can still be self-matched.
+                                bubbles.taps.closed(
+                                    if accepted_ok { Close::Accept } else { Close::Refused },
+                                    now_ms(),
+                                );
+                                bubbles.taps.tap(verdict, now_ms());
                                 if !accepted_ok {
                                     bubbles.end_unaccepted_bubble(
                                         ended_slot.0,
@@ -4887,7 +4949,7 @@ pub fn spawn<R: Runtime>(
                             // dismiss; we can't safely tell a source-word edit from
                             // a forward fix-up, and a wrong-place accept is worse
                             // than a missed one).
-                            end_pending_bubble(&mut pending_suggestion, &mut bubbles, &app_handle);
+                            end_pending_bubble(&mut pending_suggestion, &mut bubbles, &app_handle, Close::Backspace);
                             // Funnel: a backspace passed the pause filter and
                             // enters the edit pipeline (not a modifier drop).
                             funnel.keystrokes_accepted += 1;
@@ -5050,15 +5112,18 @@ pub fn spawn<R: Runtime>(
                                     rhythm_store::dump(&rhythm);
                                     bubbles.diary.dump();
                                     bubbles.drift.dump(pending_suggestion.is_some());
+                                    bubbles.taps.dump();
                                     accept_ledger.dump(in_flight.is_some());
                                     dump_classifications(&word_patterns, &motor_map);
                                     funnel.reset(now_ms());
                                     rhythm.counts = Default::default();
+                                    bubbles.taps.reset_counts();
                                     continue;
                                 }
                                 if matches!(single_char, Some('r') | Some('R')) {
                                     funnel.reset(now_ms());
                                     rhythm.counts = Default::default();
+                                    bubbles.taps.reset_counts();
                                     continue;
                                 }
                             }
@@ -5625,6 +5690,7 @@ pub fn spawn<R: Runtime>(
                                                             record_pattern_outcome(&mut word_patterns, &mut funnel, OutcomeEvent::Shown, &ps.typed, &ps.target, now_ms());
                                                         }
                                                         log_bubble_debug(now_ms(), &ps.typed, &ps.target, &fire_meta);
+                                                        bubbles.taps.shown(now_ms());
                                                         pending_suggestion = Some(ps);
                                                     }
                                                 }
@@ -5759,7 +5825,7 @@ pub fn spawn<R: Runtime>(
                                     ps.outer_trail_len,
                                     ANCHORED_ACCEPT_ENABLED,
                                 ) {
-                                    end_pending_bubble(&mut pending_suggestion, &mut bubbles, &app_handle);
+                                    end_pending_bubble(&mut pending_suggestion, &mut bubbles, &app_handle, Close::Key);
                                 }
                             }
                         }
@@ -5841,6 +5907,9 @@ pub fn spawn<R: Runtime>(
                             flush_guess_ledger(&mut guess_ledger, guess_accuracy_path.as_deref(), now, &mut 0);
                             if let Some(path) = rhythm_path.as_deref() {
                                 rhythm_store::save(&mut rhythm, &model.motor_baseline, path);
+                            }
+                            if let Some(path) = taps_path.as_deref() {
+                                bubbles.taps.save(path);
                             }
                             tick_progress(&mut tally, progress_path.as_deref(), now, &mut 0);
                             tracing::info!("FLUSHED");
@@ -6026,7 +6095,7 @@ pub fn spawn<R: Runtime>(
                             if allow_list.set_enabled(enabled) {
                                 if !enabled {
                                     last_correction = None;
-                                    end_pending_bubble(&mut pending_suggestion, &mut bubbles, &app_handle);
+                                    end_pending_bubble(&mut pending_suggestion, &mut bubbles, &app_handle, Close::Pause);
                                 }
                                 tracing::info!("CORRECTION_GATE enabled={enabled}");
                                 persist_and_emit_allow_list(
@@ -6171,6 +6240,9 @@ pub fn spawn<R: Runtime>(
                                     // bar follows the restored record, and a bundle
                                     // without one leaves the strict starting bar.
                                     bubbles.drift.reload_record();
+                                    if let Some(path) = taps_path.as_deref() {
+                                        bubbles.taps = TapLedger::load(path);
+                                    }
                                     // Timing and its baseline follow the backup.
                                     rhythm = rhythm_path
                                         .as_deref()
@@ -6203,7 +6275,7 @@ pub fn spawn<R: Runtime>(
                             // Sole-writer delete → a true first-launch-clean state.
                             // Settle the open bubble first: ending it records an
                             // outcome, which must not land in the fresh stores.
-                            end_pending_bubble(&mut pending_suggestion, &mut bubbles, &app_handle);
+                            end_pending_bubble(&mut pending_suggestion, &mut bubbles, &app_handle, Close::Reset);
                             match delete_all_local_data(
                                 &mut motor_map,
                                 &mut word_freq,
@@ -6292,7 +6364,7 @@ pub fn spawn<R: Runtime>(
                     // typist clears it eagerly on the next keystroke.
                     if let Some(ps) = &pending_suggestion {
                         if now_ms().saturating_sub(ps.armed_at_ms) > SUGGESTION_TIMEOUT_MS {
-                            end_pending_bubble(&mut pending_suggestion, &mut bubbles, &app_handle);
+                            end_pending_bubble(&mut pending_suggestion, &mut bubbles, &app_handle, Close::Timeout);
                         }
                     }
 
@@ -6339,6 +6411,7 @@ pub fn spawn<R: Runtime>(
                         accept_ledger.note_result(InjectStatus::Aborted, Some("no_result"));
                         tracing::warn!("INJECT_NO_RESULT id={}", f.id);
                         if let InjectRequest::Accept(ps) = f.request {
+                            bubbles.taps.injection_failed(&local_date(now_ms()));
                             let _ = app_handle.emit(EVT_CORRECTION_DISMISSED, ());
                             bubbles.end_unaccepted_bubble(
                                 ps.word_end.saturating_sub(ps.word_len),
@@ -6441,6 +6514,18 @@ pub fn spawn<R: Runtime>(
                         &mut last_guess_ledger_save_ms,
                     );
 
+                    // Accept record: the same cadence, its own file.
+                    if watchdog_ticks % 3600 == 0 {
+                        bubbles.taps.prune(&oldest_tap_day(now_ms()));
+                    }
+                    if let Some(path) = taps_path.as_deref() {
+                        if now_ms().saturating_sub(last_taps_save_ms) >= LEARNING_FLUSH_INTERVAL_MS
+                            && bubbles.taps.save(path)
+                        {
+                            last_taps_save_ms = now_ms();
+                        }
+                    }
+
                     // Typing rhythm: the same cadence, its own file.
                     if let Some(path) = rhythm_path.as_deref() {
                         if now_ms().saturating_sub(last_rhythm_save_ms) >= LEARNING_FLUSH_INTERVAL_MS
@@ -6479,6 +6564,7 @@ pub fn spawn<R: Runtime>(
                         }
                         bubbles.diary.dump();
                                     bubbles.drift.dump(pending_suggestion.is_some());
+                                    bubbles.taps.dump();
                                     accept_ledger.dump(in_flight.is_some());
                         // Read-only kill-switch observability (no injection).
                         dump_classifications(&word_patterns, &motor_map);
@@ -6723,6 +6809,9 @@ pub fn spawn<R: Runtime>(
 
         if let Some(path) = rhythm_path.as_deref() {
             rhythm_store::save(&mut rhythm, &model.motor_baseline, path);
+        }
+        if let Some(path) = taps_path.as_deref() {
+            bubbles.taps.save(path);
         }
         // Component 5c: graceful-shutdown save. The 100-observation cadence
         // can leave a tail of recent observations uncommitted; flush them so

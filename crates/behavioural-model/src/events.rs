@@ -6,6 +6,22 @@
 
 use serde::{Deserialize, Serialize};
 
+/// What a Shift press turned out to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShiftResult {
+    /// A clean isolated tap — the accept gesture.
+    Tap,
+    /// Another key went down while Shift was held.
+    Key,
+    /// A held key auto-repeated while Shift was held.
+    KeyRepeat,
+    /// A mouse or trackpad click.
+    Click,
+    /// Control, Option or Command was involved.
+    Modifier,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputEvent {
@@ -25,6 +41,18 @@ pub enum InputEvent {
     /// real key or mouse-down, so this fires ONLY for a clean isolated tap — a
     /// `Shift+key` chord never produces it. Carries no content (Principle #9).
     ShiftTap { timestamp_ms: u64 },
+    /// **One ended Shift press**, tap or not, for the accept record: how long it
+    /// was held and, if it wasn't a tap, what cancelled it. Follows the
+    /// [`InputEvent::ShiftTap`] it describes. `seq` counts reports so a lost one
+    /// shows. Never sent for a press that touched a secure field; carries no
+    /// content.
+    ShiftPress {
+        seq: u64,
+        held_ms: u64,
+        result: ShiftResult,
+        #[serde(default)]
+        cancelled_after_ms: Option<u64>,
+    },
     /// The adapter is up but lacks the OS permissions it needs to capture events.
     PermissionRequired,
     /// The adapter has finished initial setup and is now emitting key events.

@@ -44,6 +44,14 @@ pub const GROUPS: &[Group] = &[
         ],
     },
     Group {
+        title: "How you accept suggestions",
+        what: "How long you held Shift near a suggestion and what happened, as daily totals. No words or keys.",
+        kept: "90 days.",
+        holds_words: false,
+        test_builds_only: false,
+        files: &[Name("accept_taps.json")],
+    },
+    Group {
         title: "Words you fix",
         what: "Pairs of what you typed and what you changed it to.",
         kept: "Older fixes fade over about a month.",
