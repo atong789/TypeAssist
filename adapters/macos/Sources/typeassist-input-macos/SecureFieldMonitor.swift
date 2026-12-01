@@ -147,7 +147,7 @@ final class SecureFieldMonitor {
             // No observer (e.g. AX read blocked for this app): the flag stays
             // false and Layer 1 covers anything that trips global secure input.
             FileHandle.standardError.write(
-                Data("SECURE_FIELD_OBSERVER_FAILED pid=\(pid)\n".utf8))
+                Data("SECURE_FIELD_OBSERVER_FAILED\n".utf8))
             return
         }
         let appEl = AXUIElementCreateApplication(pid)
@@ -280,9 +280,7 @@ final class SecureFieldMonitor {
         bridge.emit(.injectionZone(dead: dead))
     }
 
-    /// Last DETAIL string and last EMITTED bit, tracked separately so the
-    /// validation log and the engine signal debounce independently.
-    private var lastWebHostDetail: String?
+    /// Last EMITTED web-host bit, so we only send (and log) on a FLIP.
     private var lastWebHostEmit: Bool?
 
     /// TF-08b weld suppression: evaluate whether the focused field is a web host
@@ -296,25 +294,21 @@ final class SecureFieldMonitor {
     /// heartbeat timer (the one primitive proven to fire here), so the signal
     /// tracks the frontmost app within one interval. Still also called on the
     /// focus-eval hook as a fast path; both run on the main thread, so the two
-    /// `last*` fields need no lock.
+    /// field needs no lock.
     ///
     /// Emits the **raw** web-host fact — the `weld_suppress` toggle is applied
     /// engine-side, NOT here: a faceless L1 adapter must not depend on reading
     /// `~/.typeassist/inject_config` (its spawned environment's `HOME` / data-dir
     /// need not match where the user wrote the file — the bug that left `emit`
     /// false). The engine owns the data dir authoritatively, so it reads the toggle.
-    /// The `WEB_HOST_EVAL` line logs on any change to the computed DETAIL (bundle /
-    /// role chain / is_web); the engine bit is emitted when `is_web` flips (a level
-    /// signal). Content-free — a single bool crosses the wire.
+    /// The bit is emitted and logged when `is_web` flips (a level signal).
+    /// Content-free — a single bool; never which app or field produced it.
     func updateWebHost() {
-        let (isWeb, detail) = Accessibility.webHostDetail()
-        if lastWebHostDetail != detail {
-            lastWebHostDetail = detail
-            FileHandle.standardError.write(
-                Data("WEB_HOST_EVAL is_web=\(isWeb) \(detail) tid=\(threadID())\n".utf8))
-        }
+        let isWeb = Accessibility.isWebHost()
         if lastWebHostEmit != isWeb {
             lastWebHostEmit = isWeb
+            FileHandle.standardError.write(
+                Data("WEB_HOST_EVAL is_web=\(isWeb) tid=\(threadID())\n".utf8))
             bridge.emit(.webHost(web: isWeb))
         }
     }
