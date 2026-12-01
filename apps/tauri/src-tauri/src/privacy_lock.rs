@@ -430,3 +430,58 @@ fn the_privacy_page_and_delete_warning_read_the_manifest() {
     let actions = read("lib/dataActions.ts");
     assert!(actions.contains("localStorage.clear()"), "web storage must be erased too");
 }
+
+/// Everything the capture helper may interpolate into a string. Its log lines are
+/// forwarded to the app's output, so app identity (bundle id, pid, name) and key
+/// codes must never appear. Adding to this list is a privacy decision.
+const SIDECAR_MAY_INTERPOLATE: &[&str] = &[
+    "a.err",
+    "a.role",
+    "a.word != nil ? \"sysWide\" : \"appEl\"",
+    "b.err",
+    "b.role",
+    "dead",
+    "isWeb",
+    "reason",
+    "rectStr(a.word)",
+    "rectStr(b.word)",
+    "secure ? \"ENTER\" : \"LEAVE\"",
+    "secureField",
+    "secureInput",
+    "threadID()",
+    "type == .tapDisabledByTimeout ? \"timeout\" : \"user-input\"",
+    "verdict",
+];
+
+#[test]
+fn the_capture_helper_never_logs_app_identity_or_keys() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../adapters/macos/Sources/typeassist-input-macos");
+    let mut seen = 0;
+    let mut bad = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let text = std::fs::read_to_string(entry.path()).unwrap();
+        for (start, _) in text.match_indices("\\(") {
+            let body = &text[start + 2..];
+            let mut depth = 1;
+            let end = body
+                .char_indices()
+                .find(|(_, c)| {
+                    depth += match c {
+                        '(' => 1,
+                        ')' => -1,
+                        _ => 0,
+                    };
+                    depth == 0
+                })
+                .map_or(0, |(i, _)| i);
+            seen += 1;
+            if !SIDECAR_MAY_INTERPOLATE.contains(&&body[..end]) {
+                bad.push(format!("{name}: {}", &body[..end]));
+            }
+        }
+    }
+    assert!(seen >= 10, "the scan stopped finding log lines ({seen})");
+    assert!(bad.is_empty(), "not allowed in a log line: {bad:?}");
+}
