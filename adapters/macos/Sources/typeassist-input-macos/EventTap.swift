@@ -30,7 +30,7 @@ final class EventTap {
     /// Set when Shift goes down alone (`.flagsChanged`), cleared by any real key
     /// or mouse-down (a `Shift+key` chord is not a tap). On Shift release while
     /// still armed we emit `.shiftTap`.
-    private var shiftArmed = false
+    private var shiftDetector = ShiftTapDetector()
 
     /// Verbose per-keystroke `GATE_READ` diagnostics, off unless
     /// `TYPEASSIST_LOG_GATE=1`. Read once at init so the hot path is a bool
@@ -209,7 +209,8 @@ final class EventTap {
         // BEFORE the keycode/secure-gate path (a click is not a key).
         switch type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-            shiftArmed = false // a click cancels an in-progress isolated-Shift tap
+            // A click cancels an in-progress isolated-Shift tap.
+            shiftDetector.click(atMs: event.timestamp / 1_000_000)
             acceptGuard.caretRelocated()
             bridge.emit(.caretMoved(reason: "mouse"))
             return
@@ -226,7 +227,9 @@ final class EventTap {
         // chord, not a tap. Done BEFORE the secure-field gate so a password
         // keystroke cancels it too (and no .shiftTap fires mid-password).
         if type == .keyDown {
-            shiftArmed = false
+            shiftDetector.keyDown(
+                isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
+                secure: isSecure, atMs: event.timestamp / 1_000_000)
             let code = event.getIntegerValueField(.keyboardEventKeycode)
             let shortcut = !event.flags.intersection([.maskCommand, .maskControl]).isEmpty
             if shortcut || Self.caretKeycodes.contains(code) {
@@ -383,28 +386,31 @@ final class EventTap {
         }
     }
 
-    /// Isolated-Shift-tap detector, driven by `.flagsChanged` transitions.
-    /// Arms when Shift goes down with NO other modifier; emits `.shiftTap` when
-    /// Shift releases while still armed (cleared meanwhile by any real key /
-    /// mouse-down / chord). Caps Lock and Fn are ignored — only Ctrl/Opt/Cmd
-    /// count as "another modifier" that turns a tap into a chord.
+    /// True while a password / secure field is in play (see the gate below).
+    private var isSecure: Bool {
+        IsSecureEventInputEnabled() || secureMonitor.isSecureFieldFocused
+    }
+
+    /// Drive [`ShiftTapDetector`] from `.flagsChanged`. Caps Lock and Fn are
+    /// ignored — only Ctrl/Opt/Cmd count as "another modifier" that turns a tap
+    /// into a chord. A tap emits `.shiftTap`; every ended press outside secure
+    /// fields also emits a content-free `.shiftPress`.
     private func handleFlagsChanged(_ event: CGEvent) {
         let flags = event.flags
-        let shiftDown = flags.contains(.maskShift)
-        let otherMods = flags.contains(.maskControl)
-            || flags.contains(.maskAlternate)
-            || flags.contains(.maskCommand)
-        if shiftDown {
-            // Arm only when Shift is the sole modifier; a chord (e.g. Shift+Cmd)
-            // is never an accept tap.
-            shiftArmed = !otherMods
-        } else {
-            // Shift released. Fire only on a clean isolated tap.
-            if shiftArmed && !otherMods {
-                let timestampMs = UInt64(event.timestamp / 1_000_000)
-                bridge.emit(.shiftTap(timestampMs: timestampMs))
-            }
-            shiftArmed = false
+        let timestampMs = UInt64(event.timestamp / 1_000_000)
+        let outcome = shiftDetector.flagsChanged(
+            shiftDown: flags.contains(.maskShift),
+            otherModifiers: flags.contains(.maskControl)
+                || flags.contains(.maskAlternate)
+                || flags.contains(.maskCommand),
+            secure: isSecure,
+            atMs: timestampMs)
+        // The tap goes first: the engine acts on it, then files the report.
+        if outcome.tap {
+            bridge.emit(.shiftTap(timestampMs: timestampMs))
+        }
+        if let press = outcome.press {
+            bridge.emit(.shiftPress(press))
         }
     }
 

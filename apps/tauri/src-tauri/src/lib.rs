@@ -4,6 +4,7 @@
 //! loop). See `engine.rs`.
 
 mod accept_check;
+mod accept_taps;
 mod allow_list;
 mod backup;
 mod data_manifest;
