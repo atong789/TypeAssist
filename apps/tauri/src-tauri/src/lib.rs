@@ -23,6 +23,9 @@ mod consent_lock;
 mod progress_reads;
 mod teach;
 mod resolution_diary;
+mod rhythm_store;
+#[cfg(test)]
+mod timing_lock;
 
 use allow_list::AllowList;
 use engine::{EngineControl, EngineControlSender};
@@ -606,6 +609,49 @@ fn show_practice<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
+/// How long a quit, backup or read waits for the engine to write.
+const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Have the engine write everything unsaved now, and wait for it. Stores are
+/// otherwise written on a timer, so anything that reads them back — or ends the
+/// process — asks first. Returns whether the engine answered.
+///
+/// This blocks: call it only from the main thread at quit. Commands use
+/// [`flush_for_command`].
+fn flush_engine<R: Runtime>(app: &AppHandle<R>) -> bool {
+    let Some(sender) = app.try_state::<EngineControlSender>() else {
+        return false; // engine not started (first run)
+    };
+    request_flush(sender.inner(), FLUSH_TIMEOUT)
+}
+
+/// Send a flush and block until the engine answers or `timeout` passes.
+pub(crate) fn request_flush(sender: &EngineControlSender, timeout: std::time::Duration) -> bool {
+    let (done, answered) = std::sync::mpsc::channel();
+    let flushed = sender.send(EngineControl::Flush { done }).is_ok()
+        && answered.recv_timeout(timeout).is_ok();
+    if !flushed {
+        tracing::warn!("FLUSH_TIMEOUT — the engine did not answer; unsaved data may be lost");
+    }
+    flushed
+}
+
+/// [`flush_engine`] for an `async` command. The wait runs on a blocking thread:
+/// on the main thread it stalls work the engine may be waiting for, and on a
+/// runtime worker it can keep the engine from being scheduled at all.
+async fn flush_for_command(sender: Option<EngineControlSender>) -> bool {
+    let Some(sender) = sender else {
+        return false; // engine not started (first run)
+    };
+    tauri::async_runtime::spawn_blocking(move || request_flush(&sender, FLUSH_TIMEOUT))
+        .await
+        .unwrap_or(false)
+}
+
+fn engine_sender<R: Runtime>(app: &AppHandle<R>) -> Option<EngineControlSender> {
+    app.try_state::<EngineControlSender>().map(|s| s.inner().clone())
+}
+
 /// Anchor the Progress dashboard panel under the tray icon, show + focus it.
 /// Same menu-bar-dropdown behaviour as Practice (hides on blur). The panel is
 /// read-only; `progress://open` tells it to (re)load its data on each open.
@@ -665,7 +711,8 @@ fn open_main_progress(app: AppHandle) {
 /// writes mean the read never sees a torn file, so this is safe from a command —
 /// no engine round-trip needed). No network path — purely local (Principle #8).
 #[tauri::command]
-fn create_backup(path: String) -> Result<(), String> {
+async fn create_backup(app: AppHandle, path: String) -> Result<(), String> {
+    flush_for_command(engine_sender(&app)).await;
     let data_dir = typeassist_data_dir().ok_or("no data directory (HOME unset)".to_string())?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -778,7 +825,8 @@ fn read_learned_lexicon() -> Result<Vec<String>, String> {
 /// "most offered, least taken" view. `state: "untracked"` means no number may be
 /// inferred (never zeros). Read-only.
 #[tauri::command]
-fn read_pattern_outcomes() -> Result<progress_reads::PatternOutcomesRead, String> {
+async fn read_pattern_outcomes(app: AppHandle) -> Result<progress_reads::PatternOutcomesRead, String> {
+    flush_for_command(engine_sender(&app)).await;
     let dir = typeassist_data_dir().ok_or("no data directory (HOME unset)".to_string())?;
     Ok(progress_reads::pattern_outcomes(&dir))
 }
@@ -1110,7 +1158,8 @@ struct ImpactPattern {
 /// Decay is applied via the store's own `snapshots()` so "N obs" matches the
 /// engine's view exactly; rows are sorted by weight desc (the brief's order).
 #[tauri::command]
-fn read_word_patterns() -> Result<Vec<ImpactPattern>, String> {
+async fn read_word_patterns(app: AppHandle) -> Result<Vec<ImpactPattern>, String> {
+    flush_for_command(engine_sender(&app)).await;
     let path = match typeassist_data_dir() {
         Some(dir) => dir.join("word_patterns.json"),
         None => return Err("no data directory (HOME unset)".into()),
@@ -1275,7 +1324,8 @@ struct KeyScore {
 /// Letters the motor map has never seen stay at zero / `well_sampled = false`,
 /// so the board always renders a full keyboard with honest empty keys.
 #[tauri::command]
-fn read_key_scores() -> Result<Vec<KeyScore>, String> {
+async fn read_key_scores(app: AppHandle) -> Result<Vec<KeyScore>, String> {
+    flush_for_command(engine_sender(&app)).await;
     use std::collections::BTreeMap;
 
     let dir = match typeassist_data_dir() {
@@ -1651,9 +1701,10 @@ pub fn run() {
             if let tauri::RunEvent::Ready = event {
                 let _ = app_handle.set_activation_policy(ActivationPolicy::Accessory);
             }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = (app_handle, event);
+            // Quit (menu, Cmd+Q, logout): write what the timer hasn't yet.
+            if let tauri::RunEvent::Exit = event {
+                let flushed = flush_engine(app_handle);
+                tracing::info!("FLUSH_ON_QUIT ok={flushed}");
             }
         });
 }
