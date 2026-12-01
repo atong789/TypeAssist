@@ -113,6 +113,13 @@
         });
       });
     });
+    // Delete everything clears this window's storage too; reload so the count held
+    // here isn't written back.
+    const offDeleted = listen<{ ok: boolean }>("data://deleted", (e) => {
+      if (!e.payload.ok) return;
+      localStorage.clear();
+      location.reload();
+    });
     const offDismiss = listen("corrections://dismissed", () => {
       // The suggestion was dropped (edited / typed on / caret moved / timed out).
       // Hide immediately so a visible bubble always means Shift will work. Only
@@ -141,6 +148,7 @@
     });
     return () => {
       offSuggest.then((f) => f());
+      offDeleted.then((f) => f());
       offDismiss.then((f) => f());
       offApplied.then((f) => f());
       clearTimeout(hideTimer);

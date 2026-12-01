@@ -12,6 +12,7 @@
   import Onboarding from "./routes/Onboarding.svelte";
   import { modalOpen } from "./lib/modal";
   import { onboarded } from "./lib/previewSettings";
+  import { dataInventory, type DataGroup } from "./lib/dataActions";
 
   // DEV-ONLY preview-state switcher. Loaded via a dynamic import GUARDED by
   // import.meta.env.DEV so a production build folds the branch to `false`, drops
@@ -39,7 +40,12 @@
   // (tauri.conf.json / Cargo), never a hardcoded string that drifts. Empty
   // until resolved; the About copy tolerates a blank for the first frame.
   let appVersion = "";
+  // The Privacy page's "what's stored" list, from the data manifest.
+  let stored: DataGroup[] = [];
   onMount(async () => {
+    dataInventory()
+      .then((g) => (stored = g))
+      .catch(() => {});
     try {
       appVersion = await getVersion();
     } catch {
@@ -416,19 +422,32 @@
           <h2 class="privacy-h">What I learn</h2>
           <p class="privacy-p">
             The shape of how you type: which keys you slip on, the short words you fix (like “teh” →
-            “the”), and your own everyday vocabulary — a private count of the words you use most,
-            and how often. The words you reach for again and again become part of that count — your
-            own names and terms included — so I recognise them instead of treating them as slips.
+            “the”), and a private count of the dictionary words you use and how often. Names and terms
+            you use again and again can join your own word list, so I recognise them instead of
+            treating them as slips.
           </p>
         </section>
         <section class="privacy-block">
           <h2 class="privacy-h">What I never keep</h2>
           <p class="privacy-p">
-            Your sentences, your documents, and your passwords. I skip secure fields entirely,
-            ignore anything you paste or auto-fill, and keep no log of your sentences — only a quiet
-            14-day note of the words you slip on and what you did, so I can show your progress. The
-            count is only ever single words and how often you use them — never the sentences they sit in —
-            and none of it ever leaves this Mac.
+            Your sentences, your documents, and your passwords. I skip secure fields entirely, ignore
+            anything you paste or auto-fill, and keep no log of your sentences. Anything with an @, or
+            a dot or slash in the middle, is never stored. I do keep single words, and pairs of what
+            you typed and what you changed it to; a fix for a slipped space includes the word beside
+            it. None of it ever leaves this Mac.
+          </p>
+        </section>
+        <section class="privacy-block">
+          <h2 class="privacy-h">What’s stored on this Mac</h2>
+          <ul class="stored">
+            {#each stored as g}
+              <li class="privacy-p"><strong>{g.title}.</strong> {g.what} {g.kept}</li>
+            {/each}
+          </ul>
+          <p class="privacy-p">
+            Words you ask me to keep are also added to your Mac’s spelling dictionary. Backup files you
+            save yourself contain your words and stay wherever you put them. “Delete everything” in
+            Settings erases all of the above from this Mac.
           </p>
         </section>
 
@@ -461,8 +480,8 @@
           <p class="privacy-p">
             Everything the app learns stays on your Mac. There is no account, no cloud, and no
             tracking. The only thing that ever leaves your Mac is a feedback message, and only if you
-            choose to write one and send it. The app does not read your passwords, secure fields, or
-            the sentences you write — see Privacy above for the full detail.
+            choose to write one and send it. The app does not keep your passwords, anything from secure
+            fields, or your sentences — see Privacy above for the full detail.
           </p>
         </section>
         <section class="privacy-block">
@@ -716,6 +735,10 @@
     font-size: 1.02rem;
     font-weight: 600;
     letter-spacing: -0.01em;
+  }
+  .stored {
+    margin: 0 0 0.6rem;
+    padding-left: 1.1rem;
   }
   .privacy-p {
     margin: 0;

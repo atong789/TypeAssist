@@ -114,9 +114,38 @@ export async function applyRestore(path: string): Promise<{ ok: boolean; message
   return r.ok ? { ok: true, message: r.message } : { ok: false, message: r.message || "Restore failed." };
 }
 
-// Erase ALL learned data on disk (and reset Corrections to off) so the app truly
-// starts fresh — equivalent to first launch. Runs through the engine (sole
-// writer); afterwards every screen reflects the now-empty store on its own.
-export async function deleteEverything(): Promise<void> {
-  await invoke("delete_all_data");
+// One user-facing line of the data manifest (Rust `data_manifest::Group`) — the
+// source of both the Privacy page list and the Delete everything warning.
+export interface DataGroup {
+  title: string;
+  what: string;
+  kept: string;
+  holds_words: boolean;
+}
+
+export const dataInventory = () => invoke<DataGroup[]>("data_inventory");
+
+// Erase EVERYTHING the app keeps on this Mac so it starts like a first launch.
+// The engine (sole writer) erases the files and reports on `data://deleted`; only
+// then is this window's own storage (name, setup, language) cleared and the app
+// reloaded, which lands on onboarding. A failure leaves everything as it was.
+export async function deleteEverything(): Promise<{ ok: boolean; message: string }> {
+  let stop: (() => void) | undefined;
+  let finish: (r: { ok: boolean; message: string }) => void = () => {};
+  const outcome = new Promise<{ ok: boolean; message: string }>((resolve) => (finish = resolve));
+  stop = await listen<{ ok: boolean; message: string }>("data://deleted", (e) => finish(e.payload));
+  const timer = setTimeout(() => finish({ ok: false, message: "Delete timed out." }), 15000);
+  try {
+    await invoke("delete_all_data");
+  } catch (e) {
+    finish({ ok: false, message: String(e) });
+  }
+  const r = await outcome;
+  clearTimeout(timer);
+  stop?.();
+  if (r.ok) {
+    localStorage.clear();
+    location.reload();
+  }
+  return r;
 }

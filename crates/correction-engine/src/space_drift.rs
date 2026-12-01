@@ -149,6 +149,9 @@ pub fn load_stats(path: &Path) -> DriftStats {
     match serde_json::from_slice::<DriftFile>(&bytes) {
         Ok(f) if f.version == SPACE_DRIFT_FILE_VERSION => f.early,
         Ok(f) => {
+            if f.version > SPACE_DRIFT_FILE_VERSION {
+                crate::persist::freeze(path);
+            }
             crate::persist::quarantine_corrupt(
                 path,
                 format!("space_drift version {} unsupported", f.version),

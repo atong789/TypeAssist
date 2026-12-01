@@ -43,7 +43,7 @@ use crate::resolution_diary::{DiaryOutcome, ResolutionDiary};
 use crate::teach;
 use behavioural_model::{BehaviouralModel, InputEvent, OutboundCommand};
 use correction_engine::{
-    classify_slip, decide, has_motor_evidence, measure_token_motor, normalize_word,
+    classify_slip, decide, has_motor_evidence, is_blocked_word, measure_token_motor, normalize_word,
     ranked_known_candidates, score_candidates, should_log, target_is_recordable, AnchorTracker,
     Confidence, ConfidenceTier, DecisionLedger, DecisionOutcome, GuessLedger, Lexicon,
     LexiconProposer, MotorLedger, MotorMap, ObserveReport, Outcome, OutcomeEvent, OutcomeResolver,
@@ -391,6 +391,8 @@ pub enum EngineControl {
     /// and reset the correction gate to **off**. Emits [`EVT_DATA_DELETED`] plus
     /// the refreshed [`EVT_CORRECTION_STATE`] / [`EVT_LEARNED_SNAPSHOT`].
     DeleteAllData,
+    /// The single debug-logging switch. Off also erases the word logs.
+    SetDebugLogging { enabled: bool },
     /// **Resolution diary — opt in / out.** Turn the per-event diary on (creates
     /// the flag file) or off (**deletes the log** — opt-out erases). Engine = sole
     /// writer. Emits [`EVT_RESOLUTION_DIARY`].
@@ -1620,6 +1622,10 @@ pub fn accessibility_granted() -> bool {
 /// This is the single source of truth for both the setup spawn-defer decision
 /// and the `is_first_run` command the webview reads, so the two can't disagree.
 pub fn is_first_run() -> bool {
+    // Delete everything asks for a first launch again, grant or no grant.
+    if typeassist_dir().is_some_and(|d| d.join(crate::backup::ONBOARDING_PENDING_FILE).exists()) {
+        return true;
+    }
     let has_learning_data = motor_map_path().map(|p| p.exists()).unwrap_or(false);
     !has_learning_data && !accessibility_granted()
 }
@@ -1632,10 +1638,15 @@ fn word_patterns_path() -> Option<PathBuf> {
     typeassist_dir().map(|d| d.join("word_patterns.json"))
 }
 
+const KEEP_GUESS_LEDGER: bool = cfg!(debug_assertions);
+
 /// `~/.typeassist/guess_accuracy.json` — the observe-only guesser accuracy
 /// scoreboard (M3 accuracy-gated suggestion work, Phase 1). Its OWN file beside
 /// the word-pattern store; measurement only, never read back into correction.
-fn guess_accuracy_path() -> Option<PathBuf> {
+pub(crate) fn guess_accuracy_path() -> Option<PathBuf> {
+    if !KEEP_GUESS_LEDGER {
+        return None; // release builds never write the word scoreboard
+    }
     typeassist_dir().map(|d| d.join("guess_accuracy.json"))
 }
 
@@ -1713,7 +1724,7 @@ impl OutcomeCounts {
 /// guard so a legitimate skip is never mistaken for a broken call).
 fn outcome_pair_recordable(typed: &str, target: &str) -> bool {
     let (t, g) = (normalize_word(typed), normalize_word(target));
-    !t.is_empty() && !g.is_empty() && t != g
+    !t.is_empty() && !g.is_empty() && t != g && !is_blocked_word(&t) && !is_blocked_word(&g)
 }
 
 /// Count one bubble event at its site (the independent side of the reconcile)
@@ -1755,42 +1766,20 @@ fn outcome_integrity_check(funnel: &Funnel, store: &mut WordPatternStore, now: u
     }
 }
 
-/// Opt-in LOCAL bubble debug log: one line per bubble that fires, with the exact
-/// typed → suggested pair, lane/tier, evidence and a timestamp. Words stay on this
-/// Mac in `~/.typeassist/bubble_debug.log` (honors `TYPEASSIST_DATA_DIR`) — no
-/// network, no UI. **Off unless switched on**: create the empty file
-/// `~/.typeassist/bubble_debug.on` (or set `TYPEASSIST_BUBBLE_LOG=1`); delete the
-/// file to turn it off. Same on-device pairs as `shadow_suggestions.log`.
-const BUBBLE_DEBUG_FLAG: &str = "bubble_debug.on";
-const BUBBLE_DEBUG_LOG: &str = "bubble_debug.log";
-/// Hard size cap so the log can never grow unbounded; past it, lines are dropped.
-const BUBBLE_DEBUG_MAX_BYTES: u64 = 1_000_000;
-
-fn bubble_debug_enabled(dir: &Path) -> bool {
-    std::env::var_os("TYPEASSIST_BUBBLE_LOG").is_some_and(|v| v == "1") || dir.join(BUBBLE_DEBUG_FLAG).exists()
-}
-
+/// LOCAL bubble debug log: one line per bubble that fires, with the exact
+/// typed → suggested pair, lane/tier, evidence and a timestamp. Written only
+/// while debug logging is on (see [`crate::debug_logging`]).
+///
 /// One log line. `typed`/`target` are exactly what the bubble shows (user's
 /// casing); `meta` carries the lane, tier, evidence and the raw lowercase target.
 fn bubble_debug_line(now: u64, typed: &str, target: &str, meta: &str) -> String {
     format!("{now} bubble  {typed} -> {target}  {meta}\n")
 }
 
-/// Append a bubble line when enabled. Best-effort: never disturbs the pipeline.
 fn log_bubble_debug(now: u64, typed: &str, target: &str, meta: &str) {
-    use std::io::Write;
     let Some(dir) = typeassist_dir() else { return };
-    if !bubble_debug_enabled(&dir) {
-        return;
-    }
-    let path = dir.join(BUBBLE_DEBUG_LOG);
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() >= BUBBLE_DEBUG_MAX_BYTES) {
-        return;
-    }
-    let line = bubble_debug_line(now, typed, target, meta);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = f.write_all(line.as_bytes());
-    }
+    let path = dir.join(crate::debug_logging::BUBBLE_LOG);
+    crate::debug_logging::append(&path, &bubble_debug_line(now, typed, target, meta));
 }
 
 /// Minimum interval between live motor-map flushes when there are unsaved
@@ -1854,7 +1843,7 @@ fn epoch_ms_from_ymd(y: i64, m: u32, d: u32) -> u64 {
 }
 
 /// `YYYY-MM-DD` for the snapshot filename stem.
-fn snapshot_date(ms: u64) -> String {
+pub(crate) fn snapshot_date(ms: u64) -> String {
     let (y, m, d) = ymd_from_epoch_ms(ms);
     format!("{y:04}-{m:02}-{d:02}")
 }
@@ -2927,7 +2916,10 @@ fn delete_all_local_data(
     word_patterns: &mut WordPatternStore,
 ) -> Result<(), String> {
     let data_dir = typeassist_dir().ok_or_else(|| "no data directory (HOME unset)".to_string())?;
-    crate::backup::delete_all_data(&data_dir)?;
+    let report = crate::backup::delete_all_data(&data_dir)?;
+    tracing::info!("DATA_ERASED removed={} not_ours={}", report.removed, report.unknown);
+    crate::data_upgrade::stamp(&data_dir, now_ms())?;
+    crate::debug_logging::refresh(&data_dir);
     *motor_map = MotorMap::new();
     *word_freq = WordFreq::new();
     *word_patterns = WordPatternStore::new();
@@ -3147,7 +3139,6 @@ fn shadow_suggestion(
 /// marker flags suggestions that surfaced only via the affected-key bonus, with
 /// the affectedness score and the bar used, so the builder can judge sharp vs noisy.
 fn append_shadow_log(path: &Path, now: u64, s: &ShadowSuggestion) {
-    use std::io::Write;
     let marker = if s.surfaced_early {
         "  EARLY(affected-key bonus)"
     } else {
@@ -3165,18 +3156,7 @@ fn append_shadow_log(path: &Path, now: u64, s: &ShadowSuggestion) {
         s.base_bar,
         marker,
     );
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        Ok(mut f) => {
-            if let Err(e) = f.write_all(line.as_bytes()) {
-                tracing::warn!("shadow log write failed: {e}");
-            }
-        }
-        Err(e) => tracing::warn!("shadow log open failed: {e}"),
-    }
+    crate::debug_logging::append(path, &line);
 }
 
 /// Early space-drift (Build 3a) shadow line. Written whenever the drift check
@@ -3191,7 +3171,6 @@ fn append_shadow_drift_log(
     bar: correction_engine::DriftBar,
     competing: Option<&str>,
 ) {
-    use std::io::Write;
     let line = format!(
         "{now} would-suggest(drift)  {} -> {}  left_freq={}  left_fixed_freq={}  right_fixed_freq={}  bar={:?}  competing={}\n",
         d.typed_span(),
@@ -3202,14 +3181,7 @@ fn append_shadow_drift_log(
         bar,
         competing.unwrap_or("-"),
     );
-    match std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        Ok(mut f) => {
-            if let Err(e) = f.write_all(line.as_bytes()) {
-                tracing::warn!("shadow drift log write failed: {e}");
-            }
-        }
-        Err(e) => tracing::warn!("shadow drift log open failed: {e}"),
-    }
+    crate::debug_logging::append(path, &line);
 }
 
 /// Append one **bold** convergence line to the shadow log: a non-word that
@@ -3219,7 +3191,6 @@ fn append_shadow_drift_log(
 /// edit's keys (even when ~0 today). Applies nothing. Best-effort, like
 /// [`append_shadow_log`].
 fn append_shadow_bold_log(path: &Path, now: u64, typed: &str, scan: &correction_engine::ConvergenceScan) {
-    use std::io::Write;
     // The fire target — the lone candidate, or the frequency-dominant one when
     // several were reachable (so NOT necessarily `candidates.first()`).
     let candidate = scan.target.as_deref().unwrap_or("");
@@ -3232,18 +3203,7 @@ fn append_shadow_bold_log(path: &Path, now: u64, typed: &str, scan: &correction_
         scan.budget,
         scan.affectedness,
     );
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        Ok(mut f) => {
-            if let Err(e) = f.write_all(line.as_bytes()) {
-                tracing::warn!("shadow bold log write failed: {e}");
-            }
-        }
-        Err(e) => tracing::warn!("shadow bold log open failed: {e}"),
-    }
+    crate::debug_logging::append(path, &line);
 }
 
 /// Read-only (kill-switch OFF): classify every learned pattern and log a
@@ -3731,6 +3691,20 @@ pub fn spawn<R: Runtime>(
     let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<EngineControl>();
 
     tauri::async_runtime::spawn(async move {
+        // Before any store is read: protect newer files, migrate, expire.
+        if let Some(dir) = typeassist_dir() {
+            let r = crate::data_upgrade::upgrade(&dir, now_ms(), KEEP_GUESS_LEDGER);
+            tracing::info!("DATA_UPGRADE {r:?}");
+            if r.failures > 0 {
+                tracing::warn!("DATA_UPGRADE_INCOMPLETE failures={}", r.failures);
+            }
+        }
+        // Set by Delete everything: nothing is learned until onboarding is
+        // completed again.
+        let onboarding_pending_path =
+            typeassist_dir().map(|d| d.join(crate::backup::ONBOARDING_PENDING_FILE));
+        let mut awaiting_onboarding = onboarding_pending_path.as_deref().is_some_and(Path::exists);
+        let mut setup_dropped: u64 = 0;
         // L2 lives here for the life of the engine. Single owner, single async
         // task — no sync needed.
         let mut model = BehaviouralModel::new();
@@ -4265,6 +4239,17 @@ pub fn spawn<R: Runtime>(
                         continue;
                     }
 
+                    // After Delete everything, until setup is done again.
+                    if awaiting_onboarding
+                        && matches!(
+                            parsed,
+                            InputEvent::Key { .. } | InputEvent::Backspace { .. }
+                        )
+                    {
+                        setup_dropped += 1;
+                        continue;
+                    }
+
                     // M3 bubble gating: a pending suggestion stays ACCEPTABLE while
                     // the user types ON (anchored accept), but is dropped the moment
                     // they do anything that isn't a clean forward keystroke. The
@@ -4303,7 +4288,7 @@ pub fn spawn<R: Runtime>(
                             InputEvent::Key { .. } | InputEvent::Backspace { .. }
                         )
                     {
-                        tracing::info!("PAUSED-DROP kind={:?} input_paused={}", parsed, input_paused);
+                        tracing::info!(target: crate::debug_logging::TYPED, "PAUSED-DROP kind={:?} input_paused={}", parsed, input_paused);
                         continue;
                     }
 
@@ -4568,7 +4553,7 @@ pub fn spawn<R: Runtime>(
                                         );
                                         continue;
                                     }
-                                    tracing::info!(
+                                    tracing::info!(target: crate::debug_logging::TYPED, 
                                         "CORRECTION_APPLIED typed={:?} target={:?} delete_count={deleted}",
                                         ps.typed,
                                         ps.target
@@ -4710,7 +4695,7 @@ pub fn spawn<R: Runtime>(
                                 // capture-UI permission-revoked path surface Reconnect.
                                 let ax_ok = accessibility_granted();
                                 if !ax_ok {
-                                    tracing::warn!(
+                                    tracing::warn!(target: crate::debug_logging::TYPED, 
                                         "CORRECTION_ACCEPT_ABORTED reason=accessibility_revoked typed={:?} target={:?}",
                                         ps.typed,
                                         ps.target
@@ -4721,7 +4706,7 @@ pub fn spawn<R: Runtime>(
                                     // Stale / beyond-cap / anchored-disabled / model
                                     // mismatch — NEVER inject. A wrong-place edit is
                                     // the one outcome we refuse.
-                                    tracing::info!(
+                                    tracing::info!(target: crate::debug_logging::TYPED, 
                                         "CORRECTION_ACCEPT_DECLINED typed={:?} after_len={} word_end={} caret={} anchored_eligible={}",
                                         ps.typed,
                                         after_len,
@@ -5081,7 +5066,7 @@ pub fn spawn<R: Runtime>(
                                 // Option+letter is a text-producing dead-key
                                 // sequence (Option+e then a → á). Shift and
                                 // Caps Lock are text modifiers and stay.
-                                tracing::info!(
+                                tracing::info!(target: crate::debug_logging::TYPED, 
                                     "SHORTCUT-DROP key={:?} cmd={} ctrl={}",
                                     key,
                                     modifiers.command,
@@ -5352,7 +5337,7 @@ pub fn spawn<R: Runtime>(
                                                         // decision so a no-fire is diagnosable from the dev Terminal.
                                                         // `competitor_deferred` is a content-free verdict bool
                                                         // (Principle #8): it never names the app or the reason's source.
-                                                        tracing::info!(
+                                                        tracing::info!(target: crate::debug_logging::TYPED, 
                                                             "FIRE_DECISION word={:?} gate_on={} suggestion={:?} apostrophe_suppressed={} competitor_deferred={} dead_zone={} dead_zone_suppress={} web_host={} weld_risk={} weld_suppress={} t1={} t1_minus_t0_ms={}",
                                                             tok.core,
                                                             allow_list.correction_enabled,
@@ -5486,7 +5471,7 @@ pub fn spawn<R: Runtime>(
                                                         //   part of physical-press → t0). os_ts is the CGEvent clock
                                                         //   (uptime-based, NOT comparable to t0..t2 — context only).
                                                         let t2 = now_ms();
-                                                        tracing::info!(
+                                                        tracing::info!(target: crate::debug_logging::TYPED, 
                                                             "FIRE_TIMING typed={:?} target={:?} word_len={} t0_recv={} t1_decision={} t2_emit={} d_t0_t2_ms={} dwell_ms={} os_ts={}",
                                                             ps.typed,
                                                             ps.target,
@@ -5913,7 +5898,7 @@ pub fn spawn<R: Runtime>(
                                 lex_last_persisted = n;
                                 funnel.lex_saves += 1;
                             }
-                            tracing::info!("LEXICON_KEEP ok={} os_ok={:?} saved={:?}", report.ok, report.os_ok, report.saved_words);
+                            tracing::info!(target: crate::debug_logging::TYPED, "LEXICON_KEEP ok={} os_ok={:?} saved={:?}", report.ok, report.os_ok, report.saved_words);
                             let _ = app_handle.emit(EVT_LEARNED_SNAPSHOT, proposer.learned_snapshot());
                             let _ = app_handle.emit(EVT_LEXICON_TEACH, &report);
                         }
@@ -5928,11 +5913,22 @@ pub fn spawn<R: Runtime>(
                                 lex_last_persisted = n;
                                 funnel.lex_saves += 1;
                             }
-                            tracing::info!("LEXICON_REMOVE ok={} os_ok={:?} saved={:?}", report.ok, report.os_ok, report.saved_words);
+                            tracing::info!(target: crate::debug_logging::TYPED, "LEXICON_REMOVE ok={} os_ok={:?} saved={:?}", report.ok, report.os_ok, report.saved_words);
                             let _ = app_handle.emit(EVT_LEARNED_SNAPSHOT, proposer.learned_snapshot());
                             let _ = app_handle.emit(EVT_LEXICON_TEACH, &report);
                         }
                         EngineControl::ConsentResolutionDiary => {
+                            // Sent only when onboarding completes.
+                            if awaiting_onboarding {
+                                if let Some(p) = onboarding_pending_path.as_deref() {
+                                    let _ = std::fs::remove_file(p);
+                                }
+                                awaiting_onboarding = false;
+                                // Idempotent; restarts tracking after a Delete.
+                                word_patterns.start_outcome_tracking(now_ms());
+                                tracing::info!("SETUP_COMPLETE keys_ignored_during_setup={setup_dropped}");
+                                setup_dropped = 0;
+                            }
                             let payload = match bubbles.diary.consent(now_ms()) {
                                 Ok(on) => {
                                     tracing::info!("RESOLUTION_DIARY consent recorded enabled={on}");
@@ -5944,6 +5940,13 @@ pub fn spawn<R: Runtime>(
                                 }
                             };
                             let _ = app_handle.emit(EVT_RESOLUTION_DIARY, payload);
+                        }
+                        EngineControl::SetDebugLogging { enabled } => {
+                            let Some(dir) = typeassist_dir() else { continue };
+                            match crate::debug_logging::set(&dir, enabled) {
+                                Ok(()) => tracing::info!("DEBUG_LOGGING enabled={enabled}"),
+                                Err(e) => tracing::warn!("{e}"),
+                            }
                         }
                         EngineControl::ImportResolutionDiary { path } => {
                             let payload = match bubbles.diary.import(Path::new(&path), now_ms()) {
@@ -6020,6 +6023,9 @@ pub fn spawn<R: Runtime>(
                         }
                         EngineControl::DeleteAllData => {
                             // Sole-writer delete → a true first-launch-clean state.
+                            // Settle the open bubble first: ending it records an
+                            // outcome, which must not land in the fresh stores.
+                            end_pending_bubble(&mut pending_suggestion, &mut bubbles, &app_handle);
                             match delete_all_local_data(
                                 &mut motor_map,
                                 &mut word_freq,
@@ -6043,15 +6049,31 @@ pub fn spawn<R: Runtime>(
                                     allow_list.set_enabled(false);
                                     allow_list.patterns.clear();
                                     last_correction = None;
-                                    end_pending_bubble(&mut pending_suggestion, &mut bubbles, &app_handle);
-                                    // After the pending bubble is settled (so the reconcile
-                                    // stays whole): forget the Early space-drift record.
-                                    bubbles.drift.reset();
-                                    persist_and_emit_allow_list(
-                                        &app_handle,
-                                        &allow_list,
-                                        allow_list_path.as_deref(),
-                                    );
+                                    // Everything held in memory goes too, or the next
+                                    // save writes it back.
+                                    model = BehaviouralModel::new();
+                                    guess_ledger = GuessLedger::new();
+                                    tally = DailyTally::new(local_ymd_from_epoch_ms(now_ms()));
+                                    tokenizer.reset_line();
+                                    line_buf.clear();
+                                    line_dwells.clear();
+                                    caret = 0;
+                                    anchors.clear();
+                                    ledger = DecisionLedger::new();
+                                    resolver = OutcomeResolver::new();
+                                    motor_resolver = OutcomeResolver::new();
+                                    motor_ledger = MotorLedger::new();
+                                    in_flight = None;
+                                    accept_ledger = AcceptLedger::default();
+                                    funnel = Funnel::new(now_ms());
+                                    bubbles = BubbleLedger::with_diary(ResolutionDiary::open(
+                                        typeassist_dir(),
+                                        now_ms(),
+                                    ));
+                                    bubbles.drift = DriftLedger::open(typeassist_dir());
+                                    awaiting_onboarding = true;
+                                    // Emit only: no settings file until the user sets one.
+                                    persist_and_emit_allow_list(&app_handle, &allow_list, None);
                                     tracing::info!("DATA_DELETED — fresh start");
                                     let _ = app_handle.emit(
                                         EVT_DATA_DELETED,
@@ -6255,6 +6277,9 @@ pub fn spawn<R: Runtime>(
                             &mut lex_last_persisted,
                         );
                         funnel.dump();
+                        if awaiting_onboarding {
+                            tracing::info!("SETUP_PENDING keys_ignored={setup_dropped}");
+                        }
                         bubbles.diary.dump();
                                     bubbles.drift.dump(pending_suggestion.is_some());
                                     accept_ledger.dump(in_flight.is_some());
@@ -6439,6 +6464,17 @@ pub fn spawn<R: Runtime>(
                                 }
                             }
                             last_word_freq_snapshot_date = Some(today);
+                        }
+                    }
+
+                    // The debug switch is re-read every tick; expiry runs hourly.
+                    if let Some(dir) = typeassist_dir() {
+                        crate::debug_logging::refresh(&dir);
+                        if watchdog_ticks % 3600 == 0 {
+                            let r = crate::data_upgrade::sweep(&dir, now_ms());
+                            if r != crate::data_upgrade::Report::default() {
+                                tracing::info!("DATA_EXPIRED {r:?}");
+                            }
                         }
                     }
                 }
@@ -7034,19 +7070,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bubble_debug_is_off_unless_flag_file_present() {
-        let scratch = ScratchDir::new("bubble_dbg");
-        let dir = scratch.file().parent().unwrap().to_path_buf();
-        let _ = std::fs::remove_file(dir.join(BUBBLE_DEBUG_FLAG));
-        if std::env::var_os("TYPEASSIST_BUBBLE_LOG").is_none() {
-            assert!(!bubble_debug_enabled(&dir), "must be off by default");
-            std::fs::write(dir.join(BUBBLE_DEBUG_FLAG), b"").unwrap();
-            assert!(bubble_debug_enabled(&dir), "flag file turns it on");
-            std::fs::remove_file(dir.join(BUBBLE_DEBUG_FLAG)).unwrap();
-            assert!(!bubble_debug_enabled(&dir), "deleting the flag turns it off");
-        }
-    }
 
 
     // ---- Per-pattern outcome loop (data-only) -----------------------------

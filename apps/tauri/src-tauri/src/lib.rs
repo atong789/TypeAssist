@@ -6,6 +6,9 @@
 mod accept_check;
 mod allow_list;
 mod backup;
+mod data_manifest;
+mod data_upgrade;
+mod debug_logging;
 mod drift_ledger;
 #[cfg(target_os = "macos")]
 mod cue_position;
@@ -14,6 +17,8 @@ mod login_item;
 #[cfg(target_os = "macos")]
 mod menu_focus;
 mod os_dictionary;
+#[cfg(test)]
+mod privacy_lock;
 mod consent_lock;
 mod progress_reads;
 mod teach;
@@ -702,10 +707,37 @@ fn apply_restore(
 /// Routed through the engine (the sole writer); it emits `data://deleted` and
 /// the refreshed `corrections://state` when done.
 #[tauri::command]
-fn delete_all_data(sender: tauri::State<EngineControlSender>) -> Result<(), String> {
+fn delete_all_data(app: AppHandle, sender: tauri::State<EngineControlSender>) -> Result<(), String> {
+    // Window chrome lives outside the data dir; it goes too (both app ids).
+    if let Some(path) = main_position_path(&app) {
+        if let Some(support) = path.parent().and_then(|p| p.parent()) {
+            let _ = std::fs::remove_file(support.join("app.typeassist/main-window-position.json"));
+        }
+        let _ = std::fs::remove_file(path);
+    }
     sender
         .send(EngineControl::DeleteAllData)
         .map_err(|e| format!("engine control channel closed: {e}"))
+}
+
+/// Tauri command: what is stored on this Mac, from the one data manifest. Feeds
+/// the Privacy page and the Delete everything warning.
+#[tauri::command]
+fn data_inventory() -> Vec<&'static data_manifest::Group> {
+    data_manifest::listed(cfg!(debug_assertions))
+}
+
+/// Tauri command: the single debug-logging switch (off by default).
+#[tauri::command]
+fn set_debug_logging(enabled: bool, sender: tauri::State<EngineControlSender>) -> Result<(), String> {
+    sender
+        .send(EngineControl::SetDebugLogging { enabled })
+        .map_err(|e| format!("engine control channel closed: {e}"))
+}
+
+#[tauri::command]
+fn read_debug_logging() -> bool {
+    engine::data_dir().is_some_and(|d| debug_logging::enabled(&d))
 }
 
 /// Tauri command: read-only 14-day resolution-diary summary (this week / prior
@@ -1384,10 +1416,15 @@ fn read_key_scores() -> Result<Vec<KeyScore>, String> {
 }
 
 pub fn run() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
+    use tracing_subscriber::prelude::*;
+    // Typed words and detailed lines print only while debug logging is on.
+    tracing_subscriber::registry()
+        .with(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
+        .with(tracing_subscriber::fmt::layer().with_filter(
+            tracing_subscriber::filter::dynamic_filter_fn(|meta, _| debug_logging::allows_now(meta)),
+        ))
         .init();
 
     tauri::Builder::default()
@@ -1428,6 +1465,9 @@ pub fn run() {
             restore_preview,
             apply_restore,
             delete_all_data,
+            data_inventory,
+            set_debug_logging,
+            read_debug_logging,
             read_resolution_diary,
             read_learned_lexicon,
             keep_word,

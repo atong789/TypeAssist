@@ -130,7 +130,7 @@ impl WordFreq {
     /// abandoned. A correction means the typed form was a slip, not vocabulary.
     pub fn observe_kept(&mut self, word: &str, lexicon: &Lexicon, now: Timestamp) -> bool {
         let w = normalize_for_tally(word);
-        if w.is_empty() || !lexicon.is_known(&w) {
+        if w.is_empty() || crate::word_pattern::is_blocked_word(&w) || !lexicon.is_known(&w) {
             return false;
         }
         *self.counts.entry(w).or_insert(0.0) += 1.0;

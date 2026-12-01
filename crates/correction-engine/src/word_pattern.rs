@@ -375,7 +375,13 @@ impl WordPatternStore {
         let target = normalize_word(corrected);
 
         // No-op / empty: nothing to learn (a pure case fix folds away here).
-        if typed.is_empty() || target.is_empty() || typed == target {
+        // Addresses and paths are never learned.
+        if typed.is_empty()
+            || target.is_empty()
+            || typed == target
+            || is_blocked_word(&typed)
+            || is_blocked_word(&target)
+        {
             return PatternObserveReport::default();
         }
 
@@ -497,6 +503,9 @@ impl WordPatternStore {
         let typed = normalize_word(typed);
         let target = normalize_word(target);
         if typed.is_empty() || target.is_empty() || typed == target {
+            return false;
+        }
+        if is_blocked_word(&typed) || is_blocked_word(&target) {
             return false;
         }
         if now > self.last_now {
@@ -721,6 +730,16 @@ pub fn normalize_word(s: &str) -> String {
             c.is_ascii_graphic().then_some(c)
         })
         .collect()
+}
+
+/// Strings that are addresses or paths rather than words — `@`, `..`, or a `.`
+/// or `/` between two other characters. No word store may learn or log one.
+pub fn is_blocked_word(s: &str) -> bool {
+    if s.contains('@') || s.contains("..") {
+        return true;
+    }
+    let chars: Vec<char> = s.trim().chars().collect();
+    chars.len() > 2 && chars[1..chars.len() - 1].iter().any(|c| matches!(c, '.' | '/'))
 }
 
 /// Levenshtein distance (unit costs) between two normalized words. `pub` so the

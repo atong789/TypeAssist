@@ -195,6 +195,11 @@ impl GuessLedger {
         within_guard: bool,
         now: Timestamp,
     ) {
+        if crate::word_pattern::is_blocked_word(typed)
+            || crate::word_pattern::is_blocked_word(target)
+        {
+            return;
+        }
         let hit = guess.map(|g| g.word == target).unwrap_or(false);
         let confidence = guess.map(|g| g.confidence).unwrap_or(0.0);
 

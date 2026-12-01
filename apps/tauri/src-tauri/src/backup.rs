@@ -25,7 +25,7 @@
 //! `create_backup` command (read-only) and the engine's restore/delete handlers
 //! (write) call.
 
-use correction_engine::persist::durable_write;
+use correction_engine::persist::{durable_write, unfreeze};
 use correction_engine::{MotorMap, WordFreq, WordPatternStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -48,8 +48,6 @@ const WORD_FREQ_FILE: &str = "word_freq.json";
 /// The persisted learned lexicon (Confirmed words that stay known across restarts).
 pub const LEARNED_LEXICON_FILE: &str = "learned_lexicon.json";
 const PROGRESS_SNAPSHOTS_FILE: &str = "progress_snapshots.json";
-const GUESS_ACCURACY_FILE: &str = "guess_accuracy.json";
-const SHADOW_LOG_FILE: &str = "shadow_suggestions.log";
 const SNAPSHOTS_DIR: &str = "snapshots";
 const WORD_FREQ_SNAPSHOTS_DIR: &str = "word_freq_snapshots";
 
@@ -104,6 +102,9 @@ pub struct BackupData {
     /// `"YYYY-MM-DD"` → that day's word-freq snapshot JSON.
     #[serde(default)]
     pub word_freq_snapshots: BTreeMap<String, Value>,
+    /// Daily vocabulary totals for days whose snapshot has expired.
+    #[serde(default)]
+    pub vocab_history: Option<Value>,
 }
 
 /// A small read-only summary for the restore confirm dialog — lets the UI show
@@ -180,6 +181,7 @@ pub fn build_bundle(data_dir: &Path, app_version: &str, created_ms: u64) -> Resu
             resolution_diary: read_diary(data_dir),
             motor_snapshots: read_dated_dir(&data_dir.join(SNAPSHOTS_DIR)),
             word_freq_snapshots: read_dated_dir(&data_dir.join(WORD_FREQ_SNAPSHOTS_DIR)),
+            vocab_history: read_json(&data_dir.join(crate::data_upgrade::VOCAB_HISTORY_FILE)),
         },
     };
     let mut bytes =
@@ -262,6 +264,7 @@ pub fn summarize(bundle: &BackupBundle) -> RestoreSummary {
 // Called ONLY from the engine task (the sole writer of ~/.typeassist).
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
+    unfreeze(path);
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -270,6 +273,7 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 }
 
 fn remove_dir_if_present(dir: &Path) -> io::Result<()> {
+    unfreeze(dir);
     match std::fs::remove_dir_all(dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -289,6 +293,7 @@ fn clear_learned(data_dir: &Path) -> io::Result<()> {
     remove_if_present(&data_dir.join(PROGRESS_SNAPSHOTS_FILE))?;
     remove_if_present(&data_dir.join(correction_engine::SPACE_DRIFT_FILE))?;
     remove_if_present(&data_dir.join(crate::resolution_diary::DIARY_FILE))?;
+    remove_if_present(&data_dir.join(crate::data_upgrade::VOCAB_HISTORY_FILE))?;
     remove_dir_if_present(&data_dir.join(SNAPSHOTS_DIR))?;
     remove_dir_if_present(&data_dir.join(WORD_FREQ_SNAPSHOTS_DIR))?;
     Ok(())
@@ -321,6 +326,9 @@ fn write_dated(dir: &Path, files: &BTreeMap<String, Value>) -> Result<(), String
 pub fn apply_bundle(bundle: &BackupBundle, data_dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(data_dir).map_err(|e| format!("create {data_dir:?}: {e}"))?;
     clear_learned(data_dir).map_err(|e| format!("clear before restore: {e}"))?;
+    if let Some(v) = &bundle.data.vocab_history {
+        write_value(&data_dir.join(crate::data_upgrade::VOCAB_HISTORY_FILE), v)?;
+    }
 
     if let Some(v) = &bundle.data.motor_map {
         write_value(&data_dir.join(MOTOR_MAP_FILE), v)?;
@@ -356,22 +364,55 @@ pub fn apply_bundle(bundle: &BackupBundle, data_dir: &Path) -> Result<(), String
         )
         .map_err(|e| format!("write diary: {e}"))?;
     }
+    // A backup made before addresses and paths were blocked must not bring them back.
+    let mut cleared = crate::data_upgrade::Report::default();
+    crate::data_upgrade::clear_blocked(data_dir, false, &mut cleared);
+    if cleared.symbol_rows_cleared > 0 {
+        tracing::info!("RESTORE_CLEARED symbol_rows={}", cleared.symbol_rows_cleared);
+    }
     Ok(())
 }
 
-/// Erase **all** on-device learning + history + diagnostics so the app returns to
-/// a first-launch-clean disk. Does NOT touch `allow_list.json` — the engine
-/// handler resets the correction gate to off in memory and persists that
-/// separately, so the live in-memory state and the file stay consistent.
-pub fn delete_all_data(data_dir: &Path) -> Result<(), String> {
-    clear_learned(data_dir).map_err(|e| format!("delete learned: {e}"))?;
-    remove_if_present(&data_dir.join(GUESS_ACCURACY_FILE)).map_err(|e| format!("delete diagnostics: {e}"))?;
-    remove_if_present(&data_dir.join(SHADOW_LOG_FILE)).map_err(|e| format!("delete log: {e}"))?;
-    // The per-install diary id goes too (a fresh start is a fresh identity); the
-    // opt-in flag stays — it's the user's consent choice, not learned data.
-    remove_if_present(&data_dir.join(crate::resolution_diary::DEVICE_ID_FILE))
-        .map_err(|e| format!("delete device id: {e}"))?;
-    Ok(())
+/// What [`delete_all_data`] did, for the host's log line.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DeleteReport {
+    pub removed: usize,
+    /// Entries in the data dir that aren't ours (never touched).
+    pub unknown: usize,
+}
+
+/// Written by Delete everything: the next launch is a first launch, and nothing
+/// is learned until onboarding is completed again. Holds no data.
+pub const ONBOARDING_PENDING_FILE: &str = "onboarding_pending";
+
+/// Erase **everything** TenCalmDigits keeps in the data dir — learning, history,
+/// diagnostics, logs, settings, consent flags and the install ID — as listed by
+/// [`crate::data_manifest`]. Anything not on that list isn't ours and stays.
+pub fn delete_all_data(data_dir: &Path) -> Result<DeleteReport, String> {
+    let mut report = DeleteReport::default();
+    let entries = match std::fs::read_dir(data_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(report),
+        Err(e) => return Err(format!("read data dir: {e}")),
+    };
+    for entry in entries {
+        let path = entry.map_err(|e| format!("read data dir: {e}"))?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if crate::data_manifest::group_of(name).is_none() {
+            report.unknown += 1;
+            continue;
+        }
+        if path.is_dir() {
+            remove_dir_if_present(&path)
+        } else {
+            remove_if_present(&path)
+        }
+        .map_err(|e| format!("delete {name}: {e}"))?;
+        report.removed += 1;
+    }
+    durable_write(&data_dir.join(ONBOARDING_PENDING_FILE), b"")
+        .map_err(|e| format!("mark first launch: {e}"))?;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -425,7 +466,7 @@ mod tests {
             "v1 restore = true replace: no stale diary"
         );
 
-        // Delete-all drops the diary + the per-install device id, keeps the flag.
+        // Delete-all drops the diary, the install ID and the consent flag.
         std::fs::write(dst.join(DIARY_FILE), format!("{}\n", row)).unwrap();
         std::fs::write(dst.join(DEVICE_ID_FILE), "abcdef0123456789abcdef0123456789").unwrap();
         std::fs::write(dst.join(crate::resolution_diary::DIARY_FLAG), "").unwrap();
@@ -433,8 +474,8 @@ mod tests {
         assert!(!dst.join(DIARY_FILE).exists());
         assert!(!dst.join(DEVICE_ID_FILE).exists());
         assert!(
-            dst.join(crate::resolution_diary::DIARY_FLAG).exists(),
-            "consent flag is not learned data"
+            !dst.join(crate::resolution_diary::DIARY_FLAG).exists(),
+            "consent is asked again after Delete everything"
         );
     }
 
@@ -505,20 +546,21 @@ mod tests {
     }
 
     #[test]
-    fn delete_clears_learned_and_diagnostics_but_not_allow_list() {
+    fn delete_clears_everything_of_ours_and_leaves_other_files() {
         let dir = temp_dir("del");
         write(&dir, MOTOR_MAP_FILE, &motor_json());
-        write(&dir, GUESS_ACCURACY_FILE, &json!({ "version": 1 }));
-        std::fs::write(dir.join(SHADOW_LOG_FILE), b"line\n").unwrap();
+        std::fs::write(dir.join("shadow_suggestions.log"), b"line\n").unwrap();
+        std::fs::write(dir.join("not-ours.txt"), b"keep").unwrap();
         write(&dir, "allow_list.json", &json!({ "version": 1, "correction_enabled": true, "patterns": [] }));
 
-        delete_all_data(&dir).unwrap();
+        let report = delete_all_data(&dir).unwrap();
 
+        assert_eq!((report.removed, report.unknown), (3, 1));
         assert!(!dir.join(MOTOR_MAP_FILE).exists());
-        assert!(!dir.join(GUESS_ACCURACY_FILE).exists());
-        assert!(!dir.join(SHADOW_LOG_FILE).exists());
-        // allow_list is config — the engine resets it separately, not here.
-        assert!(dir.join("allow_list.json").exists());
+        assert!(!dir.join("shadow_suggestions.log").exists());
+        assert!(!dir.join("allow_list.json").exists());
+        assert!(dir.join("not-ours.txt").exists());
+        assert!(dir.join(ONBOARDING_PENDING_FILE).exists());
     }
 
     #[test]

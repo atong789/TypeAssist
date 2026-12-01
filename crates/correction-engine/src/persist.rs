@@ -22,7 +22,34 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Files written by a NEWER version of the app. This build must leave them
+/// byte-for-byte alone, so every writer is refused at this one choke point.
+static FROZEN: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+fn frozen() -> MutexGuard<'static, Option<HashSet<PathBuf>>> {
+    FROZEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Refuse every later write or quarantine of `path`.
+pub fn freeze(path: &Path) {
+    frozen().get_or_insert_with(HashSet::new).insert(path.to_path_buf());
+}
+
+pub fn is_frozen(path: &Path) -> bool {
+    frozen().as_ref().is_some_and(|s| s.contains(path))
+}
+
+/// Lift the freeze on a file, or everything under a directory — only for an
+/// explicit erase / replace by the user.
+pub fn unfreeze(path: &Path) {
+    if let Some(s) = frozen().as_mut() {
+        s.retain(|p| !p.starts_with(path));
+    }
+}
 
 /// Atomically and durably write `bytes` to `path`.
 ///
@@ -35,6 +62,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 ///
 /// [`File::sync_all`]: std::fs::File::sync_all
 pub fn durable_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if is_frozen(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "file was written by a newer version; left untouched",
+        ));
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -70,6 +103,9 @@ fn sync_parent_dir(path: &Path) {
 /// the store empty. A failure to rename (e.g. permissions) is logged and yields
 /// `None`, still without erroring the load.
 pub fn quarantine_corrupt(path: &Path, parse_err: impl std::fmt::Display) -> Option<PathBuf> {
+    if is_frozen(path) {
+        return None;
+    }
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
