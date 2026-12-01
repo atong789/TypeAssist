@@ -39,6 +39,9 @@ final class EventTap {
     private let logGateReads =
         ProcessInfo.processInfo.environment["TYPEASSIST_LOG_GATE"] == "1"
 
+    /// True while keystrokes are being refused by the secure-field gate.
+    private var droppingSecure = false
+
     /// Verifies the word's on-screen length before any delete (see AcceptGuard).
     private let acceptGuard = AcceptGuard(
         readCaret: {
@@ -67,7 +70,7 @@ final class EventTap {
         // Web fields vend unreliable caret positions and the check is only proven
         // on native ones: they keep the unchecked behaviour, reported as such.
         let decision: AcceptGuard.Decision
-        let isWeb = Accessibility.webHostDetail().isWeb
+        let isWeb = Accessibility.isWebHost()
         decision = isWeb ? .inject(delete: requested, adjusted: false) : check()
         switch decision {
         case .abort(let reason):
@@ -260,21 +263,27 @@ final class EventTap {
 
         // Per-key diagnostic (opt-in via TYPEASSIST_LOG_GATE=1): exactly the
         // booleans the gate is about to act on, plus the reader thread id —
-        // keycode only, never the character. Off by default so normal runs
-        // aren't flooded with one line per keystroke; enable it to confirm the
-        // tap sees `secureField=true` in a password field (and reader/writer
-        // threads line up).
+        // never which key. Off by default so normal runs aren't flooded with
+        // one line per keystroke; enable it to confirm the tap sees
+        // `secureField=true` in a password field (and reader/writer threads
+        // line up).
         if logGateReads {
             FileHandle.standardError.write(Data(
-                "GATE_READ keycode=\(keycode) secureField=\(secureField) secureInput=\(secureInput) tid=\(threadID())\n".utf8))
+                "GATE_READ secureField=\(secureField) secureInput=\(secureInput) tid=\(threadID())\n".utf8))
         }
 
         if secureInput || secureField {
-            let reason = secureInput ? "secureEventInput" : "axSecureField"
-            FileHandle.standardError.write(
-                Data("SECURE_FIELD_DROP keycode=\(keycode) reason=\(reason)\n".utf8))
+            // One line when dropping starts — never a key code, and never one
+            // line per key (that would give away a password's length).
+            if !droppingSecure {
+                droppingSecure = true
+                let reason = secureInput ? "secureEventInput" : "axSecureField"
+                FileHandle.standardError.write(
+                    Data("SECURE_FIELD_DROP started reason=\(reason)\n".utf8))
+            }
             return
         }
+        droppingSecure = false
 
         let timestampNs = event.timestamp
         let timestampMs = UInt64(timestampNs / 1_000_000)

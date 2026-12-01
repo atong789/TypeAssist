@@ -193,8 +193,7 @@ enum Accessibility {
         "com.duckduckgo.macos.browser",
     ]
 
-    /// Whether the focused field is a web content host, plus a rich detail string
-    /// for the validation log. Two signals, OR'd:
+    /// Whether the focused field is a web content host. Two signals, OR'd:
     ///   1. **AXWebArea ancestor** — walk the focused element's `AXParent` chain for
     ///      an `AXWebArea` (rendered web content). Works for normal contenteditable
     ///      (Gmail) and Electron; runtime-derived. But **Google Docs** is a
@@ -203,59 +202,32 @@ enum Accessibility {
     ///   2. **Browser bundle id** (fallback) — the frontmost app is a known browser.
     ///      Rescues Docs (and any web surface the walk misses) since the bundle id
     ///      doesn't depend on the page's AX tree.
-    /// Content-blind: reads element ROLES / SUBROLES and the app bundle id (an
-    /// ephemeral, never-persisted read — Principle #8), never text. The `detail`
-    /// records the full role chain + why the walk stopped, so a dev run confirms
-    /// exactly where Docs' AX chain breaks.
-    static func webHostDetail() -> (isWeb: Bool, detail: String) {
+    /// Content-blind: reads element ROLES and the app bundle id (an ephemeral read —
+    /// Principle #8: never persisted or logged), never text.
+    static func isWebHost() -> Bool {
         primeAXConnection()
-        guard let front = NSWorkspace.shared.frontmostApplication else {
-            return (false, "no-frontmost")
-        }
-        let bundle = front.bundleIdentifier ?? "?"
-        let isBrowser = browserBundleIDs.contains(bundle)
-
-        func roleSub(_ e: AXUIElement) -> String {
-            let r = (copyAttr(e, kAXRoleAttribute as String) as? String) ?? "?"
-            let s = (copyAttr(e, kAXSubroleAttribute as String) as? String) ?? "-"
-            return s == "-" ? r : "\(r)/\(s)"
-        }
+        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+        let isBrowser = front.bundleIdentifier.map(browserBundleIDs.contains) ?? false
 
         guard let f = copyAttr(
                 AXUIElementCreateApplication(front.processIdentifier),
                 kAXFocusedUIElementAttribute as String),
               CFGetTypeID(f) == AXUIElementGetTypeID() else {
             // No focused element to walk — the browser fallback still decides.
-            return (isBrowser, "bundle=\(bundle) browser=\(isBrowser) focused=none")
+            return isBrowser
         }
 
         var el = f as! AXUIElement
-        var chain = [roleSub(el)]
-        var foundWebArea = false
-        var stop = "depth-cap"
         for _ in 0..<webAncestorMaxHops {
             guard let p = copyAttr(el, kAXParentAttribute as String),
-                  CFGetTypeID(p) == AXUIElementGetTypeID() else {
-                stop = "nil-parent"
-                break
-            }
+                  CFGetTypeID(p) == AXUIElementGetTypeID() else { break }
             let parent = p as! AXUIElement
-            chain.append(roleSub(parent))
             if (copyAttr(parent, kAXRoleAttribute as String) as? String) == "AXWebArea" {
-                foundWebArea = true
-                stop = "found-AXWebArea"
-                break
+                return true
             }
             el = parent
         }
-
-        let isWeb = foundWebArea || isBrowser
-        let method = foundWebArea ? "webarea" : (isBrowser ? "browser-fallback" : "none")
-        return (
-            isWeb,
-            "bundle=\(bundle) browser=\(isBrowser) method=\(method) stop=\(stop) "
-                + "chain=\(chain.joined(separator: ">"))"
-        )
+        return isBrowser
     }
 
     // MARK: - Phase 0 / M3 overlay feasibility probe
@@ -297,9 +269,7 @@ enum Accessibility {
     static func probeFocusedGeometry() -> String {
         primeAXConnection()
 
-        let front = NSWorkspace.shared.frontmostApplication
-        let bundle = front?.bundleIdentifier ?? "?"
-        let pid = front?.processIdentifier ?? 0
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
 
         let a = focusedGeometry(of: AXUIElementCreateSystemWide())
         let b = pid != 0
@@ -312,8 +282,7 @@ enum Accessibility {
         } else {
             verdict = "UNAVAILABLE"
         }
-        return "AXPROBE app=\(bundle)"
-            + " sysWide[role=\(a.role) word=\(rectStr(a.word)) err=\(a.err)]"
+        return "AXPROBE sysWide[role=\(a.role) word=\(rectStr(a.word)) err=\(a.err)]"
             + " appEl[role=\(b.role) word=\(rectStr(b.word)) err=\(b.err)]"
             + " ⇒ \(verdict)"
     }
