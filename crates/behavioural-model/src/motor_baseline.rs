@@ -388,6 +388,74 @@ pub struct Reliability {
     pub n_eff: f64,
 }
 
+/// One saved cell: hand, finger and (for leaf rows) the key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SavedCell {
+    pub hand: Hand,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finger: Option<Finger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub mean: f64,
+    pub var: f64,
+    pub n_eff: f64,
+}
+
+impl SavedCell {
+    fn new(hand: Hand, finger: Option<Finger>, key: Option<String>, c: EwmaCell) -> Self {
+        Self { hand, finger, key, mean: c.mean, var: c.var, n_eff: c.n_eff }
+    }
+
+    fn cell(&self) -> EwmaCell {
+        EwmaCell { mean: self.mean, var: self.var, n_eff: self.n_eff }
+    }
+}
+
+/// The learned dwell and inter-key cells, as saved between runs. Rows carry
+/// their level: hand, hand + finger, or hand + finger + key.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BaselineState {
+    #[serde(default)]
+    pub dwell: Vec<SavedCell>,
+    #[serde(default)]
+    pub iki: Vec<SavedCell>,
+}
+
+type Leaves = HashMap<(Hand, Finger, String), EwmaCell>;
+type Fingers = HashMap<(Hand, Finger), EwmaCell>;
+type Hands = HashMap<Hand, EwmaCell>;
+
+fn save_levels(keys: &Leaves, fingers: &Fingers, hands: &Hands) -> Vec<SavedCell> {
+    let mut rows: Vec<SavedCell> = keys
+        .iter()
+        .map(|((h, f, k), c)| SavedCell::new(*h, Some(*f), Some(k.clone()), *c))
+        .chain(fingers.iter().map(|((h, f), c)| SavedCell::new(*h, Some(*f), None, *c)))
+        .chain(hands.iter().map(|(h, c)| SavedCell::new(*h, None, None, *c)))
+        .collect();
+    // A stable order, so an unchanged baseline writes unchanged bytes.
+    rows.sort_by_cached_key(|r| format!("{:?}{:?}{:?}", r.hand, r.finger, r.key));
+    rows
+}
+
+fn load_levels(rows: &[SavedCell], keys: &mut Leaves, fingers: &mut Fingers, hands: &mut Hands) {
+    keys.clear();
+    fingers.clear();
+    hands.clear();
+    for r in rows {
+        match (r.finger, &r.key) {
+            (Some(f), Some(k)) => {
+                keys.insert((r.hand, f, k.clone()), r.cell());
+            }
+            (Some(f), None) => {
+                fingers.insert((r.hand, f), r.cell());
+            }
+            (None, _) => {
+                hands.insert(r.hand, r.cell());
+            }
+        }
+    }
+}
+
 /// Per-user motor baseline — Component 5c Layer A. See module docs.
 #[derive(Debug)]
 pub struct MotorBaseline {
@@ -522,6 +590,26 @@ impl MotorBaseline {
                 .observe(iki_sample, lambda);
         }
         self.last_key_timestamp_ms = Some(timestamp_ms);
+    }
+
+    /// The learned cells, for saving. The last-key timestamp is not kept.
+    pub fn export(&self) -> BaselineState {
+        BaselineState {
+            dwell: save_levels(&self.keys, &self.fingers, &self.hands),
+            iki: save_levels(&self.iki_keys, &self.iki_fingers, &self.iki_hands),
+        }
+    }
+
+    /// Replace the learned cells with a saved state.
+    pub fn restore(&mut self, state: &BaselineState) {
+        load_levels(&state.dwell, &mut self.keys, &mut self.fingers, &mut self.hands);
+        load_levels(
+            &state.iki,
+            &mut self.iki_keys,
+            &mut self.iki_fingers,
+            &mut self.iki_hands,
+        );
+        self.last_key_timestamp_ms = None;
     }
 
     /// IKI for the current keystroke if and only if the gap from the

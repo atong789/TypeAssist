@@ -35,6 +35,10 @@ const STORES: &[(&str, u64)] = &[
     ("allow_list.json", 1),
     ("guess_accuracy.json", correction_engine::guess_ledger::GUESS_LEDGER_VERSION as u64),
     (VOCAB_HISTORY_FILE, 1),
+    (
+        crate::rhythm_store::RHYTHM_FILE,
+        behavioural_model::rhythm::RHYTHM_VERSION as u64,
+    ),
 ];
 const STORE_DIRS: &[(&str, u64)] = &[
     ("snapshots", correction_engine::motor_map::MOTOR_MAP_VERSION as u64),

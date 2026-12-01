@@ -41,7 +41,10 @@ use crate::os_dictionary::MacSpellBackend;
 use crate::drift_ledger::DriftLedger;
 use crate::resolution_diary::{DiaryOutcome, ResolutionDiary};
 use crate::teach;
+use behavioural_model::rhythm::Rhythm;
 use behavioural_model::{BehaviouralModel, InputEvent, OutboundCommand};
+
+use crate::rhythm_store::{self, RHYTHM_FILE};
 use correction_engine::{
     classify_slip, decide, has_motor_evidence, is_blocked_word, measure_token_motor, normalize_word,
     ranked_known_candidates, score_candidates, should_log, target_is_recordable, AnchorTracker,
@@ -61,6 +64,9 @@ use volatility_map::VolatilityMap;
 pub const EVT_KEYSTROKE: &str = "engine://keystroke";
 pub const EVT_DECISION: &str = "engine://decision";
 pub const EVT_MODEL_SNAPSHOT: &str = "engine://model-snapshot";
+
+/// Per-key model snapshots feed the debug view, which is for test builds.
+const SEND_MODEL_SNAPSHOTS: bool = cfg!(debug_assertions);
 /// Fired once per confirmed slip detected by L2's `SlipDetector` during
 /// ingest. The debug panel marks these in the feed.
 pub const EVT_SLIP: &str = "engine://slip";
@@ -315,6 +321,9 @@ pub enum EngineControl {
     /// AND the lex's learned set. Emits [`EVT_LEXICON_RESET`] and a
     /// fresh empty [`EVT_LEARNED_SNAPSHOT`].
     ResetLexicon,
+    /// Write everything unsaved now, then answer on `done`. Used before quit,
+    /// backup and reading the stores back.
+    Flush { done: std::sync::mpsc::Sender<()> },
     /// Suppress / resume LEXICON credit. While paused, every
     /// `note_record` call is a no-op (see
     /// [`correction_engine::LexiconProposer::set_credit_paused`]) —
@@ -1786,7 +1795,12 @@ fn log_bubble_debug(now: u64, typed: &str, target: &str, meta: &str) {
 /// observations. The watchdog checks every 1s; flushing at most this often
 /// bounds force-quit data loss to ~this window while keeping disk writes
 /// modest during continuous typing. See [`flush_motor_map`].
-const MOTOR_FLUSH_INTERVAL_MS: u64 = 2_000;
+const MOTOR_FLUSH_INTERVAL_MS: u64 = LEARNING_FLUSH_INTERVAL_MS;
+
+/// How often the learning stores (motor map, word patterns, vocabulary,
+/// scoreboard, typing rhythm) are written while typing. Quit, backup and the
+/// read commands flush at once; a force-quit loses at most this window.
+const LEARNING_FLUSH_INTERVAL_MS: u64 = 30_000;
 
 /// Idle gap after which the watchdog drops the live line buffer (+ caret +
 /// anchors) and starts the next keystroke on a clean line.
@@ -1845,6 +1859,12 @@ fn epoch_ms_from_ymd(y: i64, m: u32, d: u32) -> u64 {
 /// `YYYY-MM-DD` for the snapshot filename stem.
 pub(crate) fn snapshot_date(ms: u64) -> String {
     let (y, m, d) = ymd_from_epoch_ms(ms);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// The local calendar date, `YYYY-MM-DD`.
+fn local_date(ms: u64) -> String {
+    let (y, m, d) = local_ymd_from_epoch_ms(ms);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
@@ -2734,6 +2754,24 @@ fn flush_motor_map(
             tracing::warn!("motor map flush save failed: {e}");
             false
         }
+    }
+}
+
+/// Add a freshly typed word's timing to the rhythm totals — length, how common
+/// it is and the time taken. Untimed (pasted) words are left to the same
+/// motor-evidence gate the ledgers use.
+fn time_sealed_word(
+    rhythm: &mut Rhythm,
+    tok: &Token,
+    line_dwells: &[u32],
+    lexicon: &Lexicon,
+) {
+    if matches!(tok.kind, TokenKind::Word) && has_motor_evidence(line_dwells, tok.start, tok.end) {
+        rhythm.word_sealed(
+            &local_date(now_ms()),
+            tok.core.chars().count(),
+            rhythm_store::commonness(lexicon, &tok.core),
+        );
     }
 }
 
@@ -3708,6 +3746,13 @@ pub fn spawn<R: Runtime>(
         // L2 lives here for the life of the engine. Single owner, single async
         // task — no sync needed.
         let mut model = BehaviouralModel::new();
+        let rhythm_path = typeassist_dir().map(|d| d.join(RHYTHM_FILE));
+        let mut rhythm = rhythm_path
+            .as_deref()
+            .map(rhythm_store::load)
+            .unwrap_or_default();
+        model.motor_baseline.restore(&rhythm.file.baseline);
+        let mut last_rhythm_save_ms: u64 = 0;
         // L4 streaming tokenizer (Component 1 of the Observing brief) —
         // the SINGLE source of word-boundary truth. The lexicon / candidate
         // / score / decision pipeline all consume sealed Word tokens from
@@ -4299,12 +4344,15 @@ pub fn spawn<R: Runtime>(
                     // model"). Lifecycle/Backspace events have no key
                     // to score → no event emitted.
                     let motor_keystroke_event: Option<MotorKeystrokeEvent> =
-                        if let InputEvent::Key {
-                            key,
-                            timestamp_ms,
-                            dwell_ms,
-                            ..
-                        } = &parsed
+                        if let (
+                            true,
+                            InputEvent::Key {
+                                key,
+                                timestamp_ms,
+                                dwell_ms,
+                                ..
+                            },
+                        ) = (SEND_MODEL_SNAPSHOTS, &parsed)
                         {
                             let (hand, finger) = match volatility_map::finger_for(key) {
                                 Some((h, f)) => (Some(h), Some(f)),
@@ -4346,18 +4394,24 @@ pub fn spawn<R: Runtime>(
                         }
                         // Broadcast the new model state so the debug "Model
                         // state" tables update live as the user types.
-                        let _ = app_handle.emit(EVT_MODEL_SNAPSHOT, model.snapshot());
+                        // Debug view only: a release build neither builds nor
+                        // sends model snapshots on each key.
+                        if SEND_MODEL_SNAPSHOTS {
+                            let _ = app_handle.emit(EVT_MODEL_SNAPSHOT, model.snapshot());
+                        }
                         // C5c Layer A — separate, finer-grained events
                         // for the motor section. Panels that don't care
                         // about motor data can ignore these without
                         // re-parsing the full model snapshot.
-                        if let Some(ev) = motor_keystroke_event {
-                            let _ = app_handle.emit(EVT_MOTOR_KEYSTROKE, ev);
+                        if SEND_MODEL_SNAPSHOTS {
+                            if let Some(ev) = motor_keystroke_event {
+                                let _ = app_handle.emit(EVT_MOTOR_KEYSTROKE, ev);
+                            }
+                            let _ = app_handle.emit(
+                                EVT_MOTOR_BASELINE,
+                                model.motor_baseline.snapshot(),
+                            );
                         }
-                        let _ = app_handle.emit(
-                            EVT_MOTOR_BASELINE,
-                            model.motor_baseline.snapshot(),
-                        );
                         lat
                     } else {
                         0.0
@@ -4482,6 +4536,7 @@ pub fn spawn<R: Runtime>(
                         }
                         InputEvent::Shutdown => break 'engine_loop,
                         InputEvent::CaretMoved { reason } => {
+                            rhythm.interrupt();
                             // Fix-B: the L1 adapter saw a gesture that can move
                             // the caret somewhere we can't dead-reckon — a
                             // mouse/trackpad click or a focus/app change. Reset
@@ -4612,6 +4667,7 @@ pub fn spawn<R: Runtime>(
                             }
                             // The tap's echo of our injection is dropped, so the
                             // engine never sees the text change — reset the line.
+                            rhythm.interrupt();
                             tokenizer.reset_line();
                             line_buf.clear();
                             line_dwells.clear();
@@ -4783,6 +4839,7 @@ pub fn spawn<R: Runtime>(
                             // Funnel: a backspace passed the pause filter and
                             // enters the edit pipeline (not a modifier drop).
                             funnel.keystrokes_accepted += 1;
+                            rhythm.backspace();
                             // Emit so the debug feed shows backspaces — they're
                             // signal, not noise (CLAUDE.md: self-corrections).
                             let _ = app_handle.emit(
@@ -4938,15 +4995,18 @@ pub fn spawn<R: Runtime>(
                                         &mut lex_last_persisted,
                                     );
                                     funnel.dump();
+                                    rhythm_store::dump(&rhythm);
                                     bubbles.diary.dump();
                                     bubbles.drift.dump(pending_suggestion.is_some());
                                     accept_ledger.dump(in_flight.is_some());
                                     dump_classifications(&word_patterns, &motor_map);
                                     funnel.reset(now_ms());
+                                    rhythm.counts = Default::default();
                                     continue;
                                 }
                                 if matches!(single_char, Some('r') | Some('R')) {
                                     funnel.reset(now_ms());
+                                    rhythm.counts = Default::default();
                                     continue;
                                 }
                             }
@@ -4998,6 +5058,7 @@ pub fn spawn<R: Runtime>(
                             }
 
                             if is_non_text {
+                                rhythm.interrupt();
                                 // Caret-only handling. Left/Right/Home/End
                                 // map to caret moves; Up/Down and every
                                 // other non-text codepoint are intentional
@@ -5072,7 +5133,17 @@ pub fn spawn<R: Runtime>(
                                     modifiers.command,
                                     modifiers.control,
                                 );
+                                rhythm.interrupt();
                             } else {
+                                // Typing rhythm: only real typed text reaches
+                                // here (echo, pause, shortcuts and navigation
+                                // are already filtered out).
+                                rhythm.key(
+                                    &local_date(now_ms()),
+                                    &key,
+                                    timestamp_ms,
+                                    dwell_ms,
+                                );
                                 // Feed the tokenizer + drive the anchor tracker.
                                 // Component 1 (token) and Component 2 (anchor)
                                 // both live downstream of this block.
@@ -5091,6 +5162,7 @@ pub fn spawn<R: Runtime>(
                                             // so the motor-evidence gate sees the
                                             // pre-newline char dwells.
                                             if let Some(tok) = tokenizer.observe_char(c) {
+                                                time_sealed_word(&mut rhythm, &tok, &line_dwells, lexicon);
                                                 emit_sealed_token(
                                                     &app_handle,
                                                     tok,
@@ -5428,6 +5500,7 @@ pub fn spawn<R: Runtime>(
                                                             }
                                                         }
                                                     }
+                                                    time_sealed_word(&mut rhythm, &tok, &line_dwells, lexicon);
                                                     emit_sealed_token(
                                                         &app_handle,
                                                         tok,
@@ -5571,6 +5644,7 @@ pub fn spawn<R: Runtime>(
                                         // single Key with the full pasted
                                         // string): nothing reaches the ledger
                                         // because no token is sealed here.
+                                        rhythm.interrupt();
                                         tokenizer.reset_line();
                                         line_buf.clear();
                                         line_dwells.clear();
@@ -5683,6 +5757,26 @@ pub fn spawn<R: Runtime>(
                 cmd = control_rx.recv() => {
                     let Some(cmd) = cmd else { break 'engine_loop; };
                     match cmd {
+                        EngineControl::Flush { done } => {
+                            // A zeroed save clock makes each writer due now;
+                            // each still writes only what has changed.
+                            let now = now_ms();
+                            if flush_motor_map(&mut motor_map, motor_map_path.as_deref(), now, &mut 0) {
+                                funnel.motor_saves += 1;
+                            }
+                            if flush_word_patterns(&mut word_patterns, word_patterns_path.as_deref(), now, &mut 0) {
+                                funnel.word_pattern_saves += 1;
+                            }
+                            flush_word_freq(&mut word_freq, word_freq_path.as_deref(), now, &mut 0);
+                            flush_learned_lexicon(&mut proposer, learned_lexicon_path.as_deref(), &mut funnel, &mut lex_last_persisted);
+                            flush_guess_ledger(&mut guess_ledger, guess_accuracy_path.as_deref(), now, &mut 0);
+                            if let Some(path) = rhythm_path.as_deref() {
+                                rhythm_store::save(&mut rhythm, &model.motor_baseline, path);
+                            }
+                            tick_progress(&mut tally, progress_path.as_deref(), now, &mut 0);
+                            tracing::info!("FLUSHED");
+                            let _ = done.send(());
+                        }
                         EngineControl::ResetLexicon => {
                             // True engine-side wipe — distinct from a
                             // panel-side "Clear" (panel mirrors only,
@@ -5780,6 +5874,7 @@ pub fn spawn<R: Runtime>(
                                     anchors.anchors().len(),
                                     caret,
                                 );
+                                rhythm.interrupt();
                                 tokenizer.reset_line();
                                 line_buf.clear();
                                 line_dwells.clear();
@@ -6000,6 +6095,13 @@ pub fn spawn<R: Runtime>(
                                     // bar follows the restored record, and a bundle
                                     // without one leaves the strict starting bar.
                                     bubbles.drift.reload_record();
+                                    // Timing and its baseline follow the backup.
+                                    rhythm = rhythm_path
+                                        .as_deref()
+                                        .map(rhythm_store::load)
+                                        .unwrap_or_default();
+                                    model = BehaviouralModel::new();
+                                    model.motor_baseline.restore(&rhythm.file.baseline);
                                     tracing::info!("DATA_RESTORED from {path}");
                                     let _ = app_handle.emit(
                                         EVT_DATA_RESTORED,
@@ -6052,6 +6154,7 @@ pub fn spawn<R: Runtime>(
                                     // Everything held in memory goes too, or the next
                                     // save writes it back.
                                     model = BehaviouralModel::new();
+                                    rhythm = Rhythm::default();
                                     guess_ledger = GuessLedger::new();
                                     tally = DailyTally::new(local_ymd_from_epoch_ms(now_ms()));
                                     tokenizer.reset_line();
@@ -6189,6 +6292,7 @@ pub fn spawn<R: Runtime>(
                             line_buf.len(),
                             LINE_IDLE_RESET_MS
                         );
+                        rhythm.interrupt();
                         tokenizer.reset_line();
                         line_buf.clear();
                         line_dwells.clear();
@@ -6254,6 +6358,15 @@ pub fn spawn<R: Runtime>(
                         &mut last_guess_ledger_save_ms,
                     );
 
+                    // Typing rhythm: the same cadence, its own file.
+                    if let Some(path) = rhythm_path.as_deref() {
+                        if now_ms().saturating_sub(last_rhythm_save_ms) >= LEARNING_FLUSH_INTERVAL_MS
+                            && rhythm_store::save(&mut rhythm, &model.motor_baseline, path)
+                        {
+                            last_rhythm_save_ms = now_ms();
+                        }
+                    }
+
                     // Progress Statistics: persist today's tally on the same
                     // cadence and roll it at the calendar-day boundary. Watchdog
                     // runs every 1s, so even an idle day rolls over promptly.
@@ -6277,6 +6390,7 @@ pub fn spawn<R: Runtime>(
                             &mut lex_last_persisted,
                         );
                         funnel.dump();
+                        rhythm_store::dump(&rhythm);
                         if awaiting_onboarding {
                             tracing::info!("SETUP_PENDING keys_ignored={setup_dropped}");
                         }
@@ -6524,6 +6638,9 @@ pub fn spawn<R: Runtime>(
         // `Bridge.swift` to understand the EOF=shutdown contract.
         drop(sidecar_child);
 
+        if let Some(path) = rhythm_path.as_deref() {
+            rhythm_store::save(&mut rhythm, &model.motor_baseline, path);
+        }
         // Component 5c: graceful-shutdown save. The 100-observation cadence
         // can leave a tail of recent observations uncommitted; flush them so
         // the session's learning survives app quit. Only reached on real
@@ -6582,6 +6699,16 @@ pub fn spawn<R: Runtime>(
 }
 
 // ---- Tests -----------------------------------------------------------------
+
+#[cfg(test)]
+pub(crate) mod timing_hooks {
+    use super::*;
+
+    /// Drive the real motor-map writer on its real cadence.
+    pub(crate) fn flush_motor(map: &mut MotorMap, path: &Path, now: u64, last: &mut u64) -> bool {
+        flush_motor_map(map, Some(path), now, last)
+    }
+}
 
 #[cfg(test)]
 mod tests {

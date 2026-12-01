@@ -33,11 +33,15 @@ use Match::{Corrupt, Name, Temp};
 pub const GROUPS: &[Group] = &[
     Group {
         title: "How your hands type",
-        what: "Which keys you land and slip on, with a daily copy. No words.",
+        what: "Which keys you land and slip on, with a daily copy, and how long keys and words take you. No words.",
         kept: "Until you delete it.",
         holds_words: false,
         test_builds_only: false,
-        files: &[Name("motor_map.json"), Name("snapshots")],
+        files: &[
+            Name("motor_map.json"),
+            Name("snapshots"),
+            Name("typing_rhythm.json"),
+        ],
     },
     Group {
         title: "Words you fix",

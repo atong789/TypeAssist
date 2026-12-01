@@ -105,6 +105,10 @@ pub struct BackupData {
     /// Daily vocabulary totals for days whose snapshot has expired.
     #[serde(default)]
     pub vocab_history: Option<Value>,
+    /// Typing rhythm (`typing_rhythm.json`): daily timing numbers and the
+    /// running baseline. Absent in older bundles.
+    #[serde(default)]
+    pub typing_rhythm: Option<Value>,
 }
 
 /// A small read-only summary for the restore confirm dialog — lets the UI show
@@ -182,6 +186,7 @@ pub fn build_bundle(data_dir: &Path, app_version: &str, created_ms: u64) -> Resu
             motor_snapshots: read_dated_dir(&data_dir.join(SNAPSHOTS_DIR)),
             word_freq_snapshots: read_dated_dir(&data_dir.join(WORD_FREQ_SNAPSHOTS_DIR)),
             vocab_history: read_json(&data_dir.join(crate::data_upgrade::VOCAB_HISTORY_FILE)),
+            typing_rhythm: read_json(&data_dir.join(crate::rhythm_store::RHYTHM_FILE)),
         },
     };
     let mut bytes =
@@ -294,6 +299,7 @@ fn clear_learned(data_dir: &Path) -> io::Result<()> {
     remove_if_present(&data_dir.join(correction_engine::SPACE_DRIFT_FILE))?;
     remove_if_present(&data_dir.join(crate::resolution_diary::DIARY_FILE))?;
     remove_if_present(&data_dir.join(crate::data_upgrade::VOCAB_HISTORY_FILE))?;
+    remove_if_present(&data_dir.join(crate::rhythm_store::RHYTHM_FILE))?;
     remove_dir_if_present(&data_dir.join(SNAPSHOTS_DIR))?;
     remove_dir_if_present(&data_dir.join(WORD_FREQ_SNAPSHOTS_DIR))?;
     Ok(())
@@ -330,6 +336,9 @@ pub fn apply_bundle(bundle: &BackupBundle, data_dir: &Path) -> Result<(), String
         write_value(&data_dir.join(crate::data_upgrade::VOCAB_HISTORY_FILE), v)?;
     }
 
+    if let Some(v) = &bundle.data.typing_rhythm {
+        write_value(&data_dir.join(crate::rhythm_store::RHYTHM_FILE), v)?;
+    }
     if let Some(v) = &bundle.data.motor_map {
         write_value(&data_dir.join(MOTOR_MAP_FILE), v)?;
     }
