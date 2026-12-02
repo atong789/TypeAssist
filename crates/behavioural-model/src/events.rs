@@ -170,7 +170,8 @@ pub enum InjectStatus {
     /// The host had already rewritten the word to the target's length; the
     /// delete count was moved to match.
     Adjusted,
-    /// A web field: injected as asked, without the length check.
+    /// Injected as asked, without the length check: a web field (no `reason`) or a
+    /// surface that exposes no caret (`reason` = `caret_blind`).
     Unverified,
     /// Nothing was injected.
     Aborted,
@@ -197,12 +198,18 @@ pub enum OutboundCommand {
     /// On `expected_len` the adapter deletes `delete_count`; on `alternate_len`
     /// it deletes `delete_count + alternate_len - expected_len`; otherwise it
     /// injects nothing. `replacement` includes the trailing boundary character.
+    ///
+    /// `span_edit` marks a re-split (it replaces a span, not a word). On a surface
+    /// whose caret can't be read at all the adapter may apply a one-word fix on this
+    /// count alone (reported `unverified`, reason `caret_blind`), but never a span.
     InjectChecked {
         id: u32,
         delete_count: u32,
         replacement: String,
         expected_len: u32,
         alternate_len: u32,
+        #[serde(default)]
+        span_edit: bool,
     },
     /// Revert the last injection, only if the caret is still where it left it.
     InjectRevert {

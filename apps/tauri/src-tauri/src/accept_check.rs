@@ -43,13 +43,26 @@ pub(crate) fn surface_after(current: Option<bool>, event: &InputEvent) -> Option
     }
 }
 
-/// `requested = applied + adjusted + unverified + Σ aborted + pending`.
+/// The sidecar's `reason` on an `unverified` answer from a surface that exposes no
+/// caret (an Electron/Chromium field with its accessibility tree off).
+pub(crate) const CARET_BLIND: &str = "caret_blind";
+
+/// Whether the Esc undo may be armed after this answer. Never on a caret-blind
+/// surface: the revert needs the caret to confirm where the fix left it, and an
+/// undo that can't be checked can re-garble the text. (Web fields keep it.)
+pub(crate) fn undo_available(status: InjectStatus, reason: Option<&str>) -> bool {
+    !(status == InjectStatus::Unverified && reason == Some(CARET_BLIND))
+}
+
+/// `requested = applied + adjusted + unverified + Σ aborted + pending`
+/// (`blind` is the part of `unverified` that came from a caret-blind surface).
 #[derive(Debug, Default)]
 pub(crate) struct AcceptLedger {
     requested: u64,
     applied: u64,
     adjusted: u64,
     unverified: u64,
+    blind: u64,
     aborted: BTreeMap<String, u64>,
 }
 
@@ -62,7 +75,12 @@ impl AcceptLedger {
         match status {
             InjectStatus::Applied => self.applied += 1,
             InjectStatus::Adjusted => self.adjusted += 1,
-            InjectStatus::Unverified => self.unverified += 1,
+            InjectStatus::Unverified => {
+                self.unverified += 1;
+                if reason == Some(CARET_BLIND) {
+                    self.blind += 1;
+                }
+            }
             InjectStatus::Aborted => {
                 *self
                     .aborted
@@ -86,11 +104,12 @@ impl AcceptLedger {
 
     pub fn dump(&self, pending: bool) {
         tracing::info!(
-            "INJECT_DUMP requested={} applied={} adjusted={} unverified={} aborted={:?}",
+            "INJECT_DUMP requested={} applied={} adjusted={} unverified={} caret_blind={} aborted={:?}",
             self.requested,
             self.applied,
             self.adjusted,
             self.unverified,
+            self.blind,
             self.aborted
         );
         if let Some(d) = self.mismatch(pending) {
@@ -125,6 +144,28 @@ mod tests {
         assert_eq!(segment_lengths(&chars("a (teh "), 3, 6, 0, 0), (5, 5));
         // Start of line, trailing quote, longer target.
         assert_eq!(segment_lengths(&chars("wrd\" "), 0, 3, 1, 1), (5, 6));
+    }
+
+    #[test]
+    fn a_caret_blind_apply_has_no_esc_undo_but_web_and_native_keep_it() {
+        use InjectStatus::*;
+        assert!(!undo_available(Unverified, Some(CARET_BLIND)));
+        assert!(undo_available(Unverified, None), "web fields keep the undo");
+        assert!(undo_available(Applied, None));
+        assert!(undo_available(Adjusted, None));
+    }
+
+    #[test]
+    fn a_caret_blind_apply_is_counted_apart_and_still_reconciles() {
+        let mut l = AcceptLedger::default();
+        l.note_requested();
+        l.note_result(InjectStatus::Unverified, Some(CARET_BLIND));
+        l.note_requested();
+        l.note_result(InjectStatus::Unverified, None); // web
+        l.note_requested();
+        l.note_result(InjectStatus::Aborted, Some("caret_blind_span"));
+        assert_eq!((l.unverified, l.blind), (2, 1));
+        assert!(l.mismatch(false).is_none());
     }
 
     #[test]

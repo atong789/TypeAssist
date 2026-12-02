@@ -75,13 +75,15 @@ enum InputEvent {
     /// on the heartbeat). Content-free. See `InputEvent::WebHost`.
     case webHost(web: Bool)
     /// What happened to an injection request: "applied" | "adjusted" |
-    /// "unverified" | "aborted". Counts and a reason tag only.
+    /// "unverified" | "aborted". Counts and a reason tag only. `unverified` carries
+    /// `caret_blind` when the surface exposes no caret (the engine then withholds
+    /// the Esc undo); web fields are `unverified` with no reason.
     case injectResult(id: UInt32, status: String, deleted: Int, reason: String?)
 }
 
 enum OutboundCommand {
     /// Replace the word only if its on-screen length checks out (AcceptGuard).
-    case injectChecked(id: UInt32, deleteCount: Int, replacement: String, expected: Int, alternate: Int)
+    case injectChecked(id: UInt32, deleteCount: Int, replacement: String, expected: Int, alternate: Int, spanEdit: Bool)
     /// Revert our last fix only if the caret is still where it left it.
     case injectRevert(id: UInt32, deleteCount: Int, replacement: String)
     /// Anchored replace — see `InputEvent::InjectAnchored` in `events.rs`.
@@ -219,7 +221,8 @@ final class Bridge {
                   let alternate = obj["alternate_len"] as? Int else { return nil }
             return .injectChecked(
                 id: UInt32(id), deleteCount: deleteCount, replacement: replacement,
-                expected: expected, alternate: alternate)
+                expected: expected, alternate: alternate,
+                spanEdit: (obj["span_edit"] as? Bool) ?? false)
         case "inject_revert":
             guard let id = obj["id"] as? Int,
                   let deleteCount = obj["delete_count"] as? Int,
