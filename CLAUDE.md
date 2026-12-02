@@ -339,7 +339,7 @@ macOS 13 (Ventura) or later. Windows and Android adapters are future work; the L
 
 `just` is the canonical entry point in the repo, but (per the note above) **do not invoke it on this machine** — use the shell equivalents. From the repo root:
 
-**Releasing.** The distributed build is a Developer-ID-signed, **notarized + stapled Universal (arm64 + x86_64) DMG** — follow `docs/releasing-beta.md` and run `docs/beta-smoke-test.md` against every DMG before it ships.
+**Releasing.** The distributed build is a Developer-ID-signed, **notarized + stapled Universal (arm64 + x86_64) DMG** — follow `docs/releasing-beta.md` and run `docs/beta-smoke-test.md` against every DMG before it ships. Any build that replaces an installed app (a DMG, or your own Mac's swap) must pass `scripts/build-lock/run.sh` (GREEN; `--sabotage` must come out RED): same bundle id, Developer ID team and designated requirement as the app it replaces (so permissions and the login item carry over), one version across the manifests, and nothing that needs admin. Nothing in the app or its install may ever require administrator rights — flag anything that would as a problem to fix.
 
 | Command | What it does |
 |---|---|
