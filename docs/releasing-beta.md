@@ -156,6 +156,39 @@ spctl -a -vv -t open --context context:primary-signature \
   "$DMG"   # → accepted, source=Notarized Developer ID
 ```
 
+## Installing a build on your own Mac (no notarization, no admin)
+
+For the builder's own Mac a notarized DMG is not needed: a locally built, signed
+app that was never downloaded carries no quarantine flag, so Gatekeeper does not
+gate its launch (`spctl --assess` still says "Unnotarized Developer ID"; that is
+expected). The signing identity must stay the **same Developer ID** as the app it
+replaces — macOS keys the Accessibility grant and the login item on the
+designated requirement (identifier + team), so a different certificate loses both.
+
+- **Apple Silicon only** (faster than the universal recipe above): build the
+  sidecar, stage it as `typeassist-input-macos-aarch64-apple-darwin` signed
+  Developer ID + `--options runtime`, then
+  `npm run tauri build -- --target aarch64-apple-darwin --bundles app --config src-tauri/tauri.release.conf.json`.
+  Output: `target/aarch64-apple-darwin/release/bundle/macos/TenCalmDigits.app`.
+- **Swift output path.** On the current toolchain `swift build --scratch-path …`
+  puts the helper under `<scratch>/out/Products/Release/`, not
+  `<scratch>/arm64-apple-macosx/release/` as step 1b assumes — locate it with
+  `find <scratch> -name typeassist-input-macos -type f -perm -u+x`. (The universal
+  recipe above has not been re-run since; check the paths before using it.)
+- **Run the lock** before installing: `scripts/build-lock/run.sh` (GREEN), and
+  `scripts/build-lock/run.sh --sabotage` (every break must come out RED). It checks
+  bundle id, version across the three manifests, Developer ID team + designated
+  requirement, hardened runtime, the two WebView entitlements, and that nothing in
+  the bundle needs admin (no setuid / root-owned files, launch daemons or
+  privileged-helper keys).
+- **Swap in place**, no admin (`/Applications` is group-writable for an admin
+  account): quit the running copy from the menu bar (it flushes), back up
+  `~/.typeassist`, keep a zip of the old app somewhere outside `/Applications` until
+  the new one is verified, `rm -rf` the old bundle, `ditto` the new one in. Same
+  bundle id, path and team means the existing login item and permission grants
+  carry over. Launch with `open /Applications/TenCalmDigits.app --stdout LOG --stderr LOG`
+  to capture the funnel log without changing how macOS attributes permissions.
+
 ## First-install cleanup on a Mac that ran an OLD-id build
 
 The new `app.tencalmdigits` id is clean on any fresh Mac. But a Mac that already
