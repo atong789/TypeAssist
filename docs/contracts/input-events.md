@@ -73,7 +73,7 @@ Emitted on every **deliberate (non-auto-repeat) space keyDown**, carrying the ad
 
 ### `inject_result`
 
-The answer to `inject_checked` / `inject_revert`, sent **before** any key is posted. `status` is `applied`, `adjusted` (delete count moved to match a host rewrite), `unverified` (web field) or `aborted` (`reason` says why: `no_baseline`, `caret_unreadable`, `field_changed`, `selection`, `length_changed`). Content-free. The core counts nothing as accepted until this arrives.
+The answer to `inject_checked` / `inject_revert`, sent **before** any key is posted. `status` is `applied`, `adjusted` (delete count moved to match a host rewrite), `unverified` (injected on the engine's count with no measurement: a web field, with no `reason`; or a surface that exposes no caret, with `reason` `caret_blind`, for which the core withholds the Esc undo) or `aborted` (`reason` says why: `no_baseline`, `caret_unreadable`, `field_changed`, `selection`, `length_changed`, `caret_blind_span`). Content-free. The core counts nothing as accepted until this arrives.
 
 ```json
 { "type": "inject_result", "id": 1, "status": "adjusted", "deleted": 6 }
@@ -123,10 +123,10 @@ Emitted just before the sidecar exits cleanly.
 
 ### `inject_checked`
 
-Replace the just-typed word **only if its on-screen length checks out**. The sidecar measures the characters from the word's start (after the last whitespace) to the caret. `expected_len` = the field still holds what was typed: delete `delete_count`. `alternate_len` = the host already rewrote it to the target: delete `delete_count + alternate_len - expected_len`. Anything else, an unreadable caret, a changed field, a selection or no baseline: inject nothing. `replacement` includes the trailing boundary character. Web fields are injected unchecked and reported `unverified`.
+Replace the just-typed word **only if its on-screen length checks out**. The sidecar measures the characters from the word's start (after the last whitespace) to the caret. `expected_len` = the field still holds what was typed: delete `delete_count`. `alternate_len` = the host already rewrote it to the target: delete `delete_count + alternate_len - expected_len`. Anything else, an unreadable caret, a changed field, a selection or no baseline: inject nothing. `replacement` includes the trailing boundary character. Web fields are injected unchecked and reported `unverified`. A surface whose focused element never answers a caret read (an Electron app with its accessibility tree off) is also injected on the count and reported `unverified` / `caret_blind` — but only after several empty reads and never for an app that has answered one; `span_edit` (default false) marks a re-split, which such a surface refuses (`caret_blind_span`).
 
 ```json
-{ "type": "inject_checked", "id": 1, "delete_count": 7, "replacement": "think ", "expected_len": 7, "alternate_len": 6 }
+{ "type": "inject_checked", "id": 1, "delete_count": 7, "replacement": "think ", "expected_len": 7, "alternate_len": 6, "span_edit": false }
 ```
 
 ### `inject_revert`

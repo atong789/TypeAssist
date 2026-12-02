@@ -51,7 +51,8 @@ final class EventTap {
         },
         secondsSinceKeyDown: {
             CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
-        })
+        },
+        frontPid: { NSWorkspace.shared.frontmostApplication?.processIdentifier })
 
     /// Space / Return / keypad Enter / Tab — a new word starts after these.
     private static let whitespaceKeycodes: Set<Int64> = [49, 36, 76, 48]
@@ -75,6 +76,10 @@ final class EventTap {
         switch decision {
         case .abort(let reason):
             bridge.emit(.injectResult(id: id, status: "aborted", deleted: 0, reason: reason))
+        case .unverified(let delete, let reason):
+            bridge.emit(.injectResult(id: id, status: "unverified", deleted: delete, reason: reason))
+            acceptGuard.willInject(delete: delete, replacement: replacement)
+            Accessibility.injectCorrection(deleteCount: delete, replacement: replacement)
         case .inject(let delete, let adjusted):
             let status = isWeb ? "unverified" : (adjusted ? "adjusted" : "applied")
             bridge.emit(.injectResult(id: id, status: status, deleted: delete, reason: nil))
@@ -122,9 +127,10 @@ final class EventTap {
 
     func handleCommand(_ command: OutboundCommand) {
         switch command {
-        case .injectChecked(let id, let delete, let replacement, let expected, let alternate):
+        case .injectChecked(let id, let delete, let replacement, let expected, let alternate, let spanEdit):
             perform(id: id, replacement: replacement, requested: delete) {
-                acceptGuard.checkAccept(delete: delete, expected: expected, alternate: alternate)
+                acceptGuard.checkAccept(
+                    delete: delete, expected: expected, alternate: alternate, spanEdit: spanEdit)
             }
         case .injectRevert(let id, let delete, let replacement):
             perform(id: id, replacement: replacement, requested: delete) {

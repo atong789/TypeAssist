@@ -29,7 +29,9 @@
 //!   `engine://lexicon-proposal`    — per word, the C5b lexicon-learning proposal (lane, motor verdict,
 //!                                    tier, occasions). Observe-only — does not write is_known yet.
 
-use crate::accept_check::{segment_lengths, surface_after, AcceptLedger, INJECT_RESULT_TIMEOUT_MS};
+use crate::accept_check::{
+    segment_lengths, surface_after, undo_available, AcceptLedger, INJECT_RESULT_TIMEOUT_MS,
+};
 use behavioural_model::events::InjectStatus;
 use std::time::Instant;
 
@@ -629,6 +631,9 @@ struct CorrectionAppliedEvent {
     target: String,
     /// `false` for an applied fix, `true` for an Escape revert.
     undo: bool,
+    /// Whether Esc will undo this fix. `false` on a caret-blind surface, where the
+    /// revert can't be checked and so isn't offered (the bubble drops its hint).
+    undo_available: bool,
 }
 
 /// Payload for [`EVT_CORRECTION_SUGGESTED`] — the bubble's before→after, with the
@@ -4687,16 +4692,21 @@ pub fn spawn<R: Runtime>(
                                         record_pattern_outcome(&mut word_patterns, &mut funnel, OutcomeEvent::Accepted, &typed_key, &target_key, now_ms());
                                     }
                                     bubbles.diary.record(DiaryOutcome::Taken, &typed_key, &target_key, None, now_ms());
+                                    let undo_ok = undo_available(status, reason.as_deref());
                                     let _ = app_handle.emit(
                                         EVT_CORRECTION_APPLIED,
                                         CorrectionAppliedEvent {
                                             typed: ps.typed.clone(),
                                             target: ps.target.clone(),
                                             undo: false,
+                                            undo_available: undo_ok,
                                         },
                                     );
-                                    // Arm the 6s Esc-undo (revert only). Carry the
-                                    // punct (QA-17) so the revert restores the quotes.
+                                    // Arm the 6s Esc-undo (revert only) — except on a
+                                    // caret-blind surface, where the revert can't be
+                                    // checked. Carry the punct (QA-17) so the revert
+                                    // restores the quotes.
+                                    if undo_ok {
                                     last_correction = Some(LastCorrection {
                                         after_len: ps.outer_trail_len + 1,
                                         typed: ps.typed,
@@ -4707,6 +4717,7 @@ pub fn spawn<R: Runtime>(
                                         fired_at_ms: now_ms(),
                                         span_edit: ps.span_edit,
                                     });
+                                    }
                                 }
                                 InjectRequest::Revert(lc) => {
                                     if !injected {
@@ -4728,6 +4739,7 @@ pub fn spawn<R: Runtime>(
                                             typed: lc.target.clone(),
                                             target: lc.typed.clone(),
                                             undo: true,
+                                            undo_available: false,
                                         },
                                     );
                                 }
@@ -4911,6 +4923,7 @@ pub fn spawn<R: Runtime>(
                                             replacement,
                                             expected_len,
                                             alternate_len,
+                                            span_edit: ps.span_edit.is_some(),
                                         },
                                     ) {
                                         accept_ledger.note_requested();
@@ -7288,6 +7301,21 @@ mod tests {
             assert!(answer < at && at < ask, "{record} must wait for the sidecar's answer");
         }
         assert!(live.contains("web_host = surface_after(web_host, &parsed);"));
+    }
+
+    #[test]
+    fn the_esc_undo_is_armed_only_when_the_answer_allows_it() {
+        // Source-level lock: a caret-blind apply must never arm the revert, and the
+        // bubble is told so it can drop its "Esc to undo" hint.
+        let src = include_str!("engine.rs");
+        let live = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        let ok = live.find("let undo_ok = undo_available(status, reason.as_deref());").expect("decided");
+        let emit = live.find("undo_available: undo_ok,").expect("bubble told");
+        let arm = live.find("if undo_ok {\n").expect("arming is gated");
+        let armed = live.find("last_correction = Some(LastCorrection {").expect("armed");
+        assert!(ok < emit && emit < arm && arm < armed);
+        // Every accept request says whether it is a span, so the adapter can refuse one.
+        assert!(live.contains("span_edit: ps.span_edit.is_some(),"));
     }
 
     #[test]

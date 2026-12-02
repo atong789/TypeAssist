@@ -43,6 +43,9 @@
     typed: string;
     target: string;
     undo: boolean;
+    // False when Esc will NOT undo this fix (a surface where Jordan can't check the
+    // caret). Absent from older engines: treated as true.
+    undo_available?: boolean;
   }
 
   type Mode = "hidden" | "suggest" | "accepted" | "reverted";
@@ -54,6 +57,9 @@
   // The stage the CURRENT card renders in — captured per-event (an accept renders
   // in the stage its suggestion was shown in, even if it tips us over N).
   let renderStage: Stage = "learning";
+  // Whether Esc will undo the fix just applied — the "Esc to undo" hint only shows
+  // when it will, so the bubble never promises an undo that isn't there.
+  let undoOffered = true;
   // Re-trigger the fade on each event so a second correction re-animates.
   let nonce = 0;
 
@@ -137,9 +143,13 @@
       if (!e.payload.undo) {
         // Accept — render in the stage it was shown in, THEN graduate the count.
         renderStage = stage;
+        undoOffered = e.payload.undo_available !== false;
         bumpAccepted();
         mode = "accepted";
-        scheduleHide(renderStage === "familiar" ? ACCEPTED_FAMILIAR_MS : ACCEPTED_LEARNING_MS);
+        // The long hold exists to carry the undo hint; without one, keep it brief.
+        scheduleHide(
+          renderStage === "familiar" || !undoOffered ? ACCEPTED_FAMILIAR_MS : ACCEPTED_LEARNING_MS,
+        );
       } else {
         // Esc revert (payload is target → typed). A brief acknowledgement.
         mode = "reverted";
@@ -178,7 +188,7 @@
       {:else if mode === "accepted"}
         <div class="body">
           <span class="lead">Fixed</span>
-          {#if renderStage === "learning"}
+          {#if renderStage === "learning" && undoOffered}
             <div class="hint"><kbd>Esc</kbd> to undo</div>
           {/if}
         </div>

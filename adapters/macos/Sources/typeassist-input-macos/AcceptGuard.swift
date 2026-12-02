@@ -25,8 +25,22 @@ final class AcceptGuard {
         /// Delete exactly this many. `adjusted` = the host had already rewritten
         /// the word to the target's length, so the count moved with it.
         case inject(delete: Int, adjusted: Bool)
+        /// **Caret-blind surface** (an Electron/Chromium field with its accessibility
+        /// tree off: the focused element never answers). Nothing can be measured, so
+        /// the engine's own count is used, exactly as for web fields. Reported
+        /// `unverified` with `reason`; the engine withholds the Esc undo for it.
+        case unverified(delete: Int, reason: String)
         case abort(reason: String)
     }
+
+    /// Why an accept was applied without a measurement.
+    static let blindReason = "caret_blind"
+    /// A re-split replaces a span and Chromium contenteditables are where it came out
+    /// one character too long (QA-15), so it is never applied unmeasured.
+    static let blindSpanAbort = "caret_blind_span"
+    /// Baseline reads in a row that returned nothing before a surface counts as
+    /// blind. One miss can be a busy app; the accept-time read adds one more.
+    static let blindSamplesNeeded = 2
 
     /// First baseline read, this long after the boundary. A caret read straight
     /// after a key is stale; TextEdit was measured settling within 31 ms.
@@ -34,7 +48,9 @@ final class AcceptGuard {
     /// Second read; both must agree or the baseline is discarded.
     static let confirmSeconds = 0.015
 
-    private let readCaret: () -> Caret?
+    private let rawReadCaret: () -> Caret?
+    /// The frontmost app's pid, to scope blindness to one running app. Memory only.
+    private let frontPid: () -> pid_t?
     /// Seconds since the session last saw a keyDown — catches a key that reached
     /// the app before our tap callback ran.
     private let secondsSinceKeyDown: () -> Double
@@ -51,10 +67,34 @@ final class AcceptGuard {
     private var echoLeft = 0
     private var echoDeadline = 0.0
 
-    init(readCaret: @escaping () -> Caret?, secondsSinceKeyDown: @escaping () -> Double) {
-        self.readCaret = readCaret
+    /// Caret-blindness evidence for ONE running app (in memory, never stored, and
+    /// forgotten when the frontmost app changes): has a caret ever been read there,
+    /// and how many reads in a row came back empty.
+    private var evidencePid: pid_t?
+    private var everReadable = false
+    private var emptyReads = 0
+
+    init(readCaret: @escaping () -> Caret?,
+         secondsSinceKeyDown: @escaping () -> Double,
+         frontPid: @escaping () -> pid_t? = { nil }) {
+        self.rawReadCaret = readCaret
         self.secondsSinceKeyDown = secondsSinceKeyDown
+        self.frontPid = frontPid
     }
+
+    /// Every caret read goes through here so the blindness evidence stays honest.
+    private func readCaret() -> Caret? {
+        let pid = frontPid()
+        if pid != evidencePid { evidencePid = pid; everReadable = false; emptyReads = 0 }
+        let caret = rawReadCaret()
+        if caret != nil { everReadable = true; emptyReads = 0 } else { emptyReads += 1 }
+        return caret
+    }
+
+    /// Blind = this app has NEVER answered a caret read and several reads in a row
+    /// came back empty. An app that has answered once is never blind: from then on
+    /// an empty or odd read means something changed, and the accept aborts.
+    private var looksBlind: Bool { !everReadable && emptyReads >= Self.blindSamplesNeeded }
 
     // MARK: - What the tap reports
 
@@ -105,10 +145,17 @@ final class AcceptGuard {
 
     /// `expected` = characters from word start to caret if the screen still holds
     /// what was typed; `alternate` = the same if it already holds the target.
-    func checkAccept(delete: Int, expected: Int, alternate: Int) -> Decision {
+    func checkAccept(delete: Int, expected: Int, alternate: Int, spanEdit: Bool = false) -> Decision {
         // Sealed by a space ⇒ the word's baseline is the one before that space;
         // sealed by punctuation ⇒ no new word has started.
         guard let base = lastKeyWasSpace ? previous : current else {
+            // No baseline. If the surface has never shown a caret (this read is empty
+            // too) there is nothing to measure: use the engine's count, but never for
+            // a re-split. A readable caret with no baseline still aborts.
+            if readCaret() == nil && looksBlind {
+                return spanEdit ? .abort(reason: Self.blindSpanAbort)
+                                : .unverified(delete: delete, reason: Self.blindReason)
+            }
             return .abort(reason: "no_baseline")
         }
         guard let caret = readCaret() else { return .abort(reason: "caret_unreadable") }
@@ -173,6 +220,12 @@ final class AcceptGuard {
         guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
               let f = focused, CFGetTypeID(f) == AXUIElementGetTypeID() else { return nil }
         let element = f as! AXUIElement
+        // A focused web area is the page, not a text field: with the accessibility
+        // tree on it answers a constant (0,0). That is no caret, so it reads as blind
+        // (measured on the Claude app with the tree on). Role only — no text.
+        var role: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success,
+           (role as? String) == "AXWebArea" { return nil }
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &value) == .success,
               let v = value, CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
