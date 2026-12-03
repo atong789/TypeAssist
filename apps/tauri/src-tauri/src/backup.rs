@@ -35,14 +35,20 @@ use std::path::Path;
 
 /// The current backup ENVELOPE schema version. Distinct from each embedded
 /// store's own internal `version` field — both are honored on restore.
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+
+/// What a backup is stamped when its motor map holds no imported counts. Only a
+/// backup that does is stamped [`CURRENT_SCHEMA_VERSION`], so an older build —
+/// which would restore such a map and drop that record on its next save — refuses
+/// exactly those, and can still restore every other backup it could before.
+pub const PLAIN_SCHEMA_VERSION: u32 = 3;
 
 /// Identity guard so we never try to restore an unrelated JSON file.
 pub const BACKUP_FORMAT: &str = "tencalmdigits-backup";
 
 // On-device file/dir names. The ONLY place the layout is spelled out; resolved
 // against a runtime-supplied data dir so nothing OS-specific lands in the file.
-const MOTOR_MAP_FILE: &str = "motor_map.json";
+pub(crate) const MOTOR_MAP_FILE: &str = "motor_map.json";
 const WORD_PATTERNS_FILE: &str = "word_patterns.json";
 const WORD_FREQ_FILE: &str = "word_freq.json";
 /// The persisted learned lexicon (Confirmed words that stay known across restarts).
@@ -119,6 +125,12 @@ pub struct BackupData {
     pub stats_ledger: Option<Value>,
 }
 
+/// True if the live map or any dated copy holds counts imported from elsewhere.
+fn holds_imported_counts(data: &BackupData) -> bool {
+    let has = |v: &Value| v.get("folded").is_some();
+    data.motor_map.as_ref().is_some_and(has) || data.motor_snapshots.values().any(has)
+}
+
 /// A small read-only summary for the restore confirm dialog — lets the UI show
 /// what it's about to overwrite *before* anything is touched.
 #[derive(Serialize)]
@@ -180,7 +192,7 @@ fn read_diary(data_dir: &Path) -> Option<Vec<Value>> {
 pub fn build_bundle(data_dir: &Path, app_version: &str, created_ms: u64) -> Result<Vec<u8>, String> {
     let bundle = BackupBundle {
         format: BACKUP_FORMAT.to_string(),
-        schema_version: CURRENT_SCHEMA_VERSION,
+        schema_version: PLAIN_SCHEMA_VERSION,
         created_ms,
         app_version: app_version.to_string(),
         data: BackupData {
@@ -199,6 +211,10 @@ pub fn build_bundle(data_dir: &Path, app_version: &str, created_ms: u64) -> Resu
             stats_ledger: read_json(&data_dir.join(correction_engine::stats_ledger::STATS_FILE)),
         },
     };
+    let mut bundle = bundle;
+    if holds_imported_counts(&bundle.data) {
+        bundle.schema_version = CURRENT_SCHEMA_VERSION;
+    }
     let mut bytes =
         serde_json::to_vec_pretty(&bundle).map_err(|e| format!("could not serialize backup: {e}"))?;
     bytes.push(b'\n');
@@ -467,7 +483,7 @@ mod tests {
         std::fs::write(src.join(DIARY_FILE), format!("{}\n", row)).unwrap();
         let bytes = build_bundle(&src, "t", 1).unwrap();
         let bundle = parse_bundle(&bytes).unwrap();
-        assert_eq!(bundle.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(bundle.schema_version, PLAIN_SCHEMA_VERSION);
         assert_eq!(
             bundle.data.resolution_diary.as_ref().map(|v| v.len()),
             Some(1)
@@ -527,7 +543,7 @@ mod tests {
 
         let bytes = build_bundle(&dir, "test", 123).unwrap();
         let bundle = parse_bundle(&bytes).unwrap();
-        assert_eq!(bundle.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(bundle.schema_version, PLAIN_SCHEMA_VERSION);
         assert_eq!(bundle.created_ms, 123);
         // timestamps intact
         assert_eq!(bundle.data.motor_map.as_ref().unwrap()["last_now"], json!(1700000000000u64));
@@ -624,7 +640,7 @@ mod tests {
         write(&src, MOTOR_MAP_FILE, &motor_json());
         write(&src, STATS_FILE, &ledger);
         let bundle = parse_bundle(&build_bundle(&src, "t", 1).unwrap()).unwrap();
-        assert_eq!(bundle.schema_version, 3, "the ledger is why the envelope moved to 3");
+        assert_eq!(bundle.schema_version, PLAIN_SCHEMA_VERSION, "nothing imported: still 3");
         assert_eq!(bundle.data.stats_ledger.as_ref(), Some(&ledger), "backup must carry the ledger");
 
         // Restore writes it back verbatim and replaces (never merges) what was there.
@@ -646,6 +662,28 @@ mod tests {
         write(&dst, STATS_FILE, &ledger);
         delete_all_data(&dst).unwrap();
         assert!(!dst.join(STATS_FILE).exists(), "delete-all must remove it");
+    }
+
+    /// Older builds drop the "already imported" record, so a backup that carries
+    /// one must be a version they refuse — and only that backup.
+    #[test]
+    fn only_a_backup_holding_imported_counts_is_closed_to_older_builds() {
+        let src = temp_dir("imported-src");
+        write(&src, MOTOR_MAP_FILE, &motor_json());
+        let plain = parse_bundle(&build_bundle(&src, "t", 1).unwrap()).unwrap();
+        assert_eq!(plain.schema_version, PLAIN_SCHEMA_VERSION);
+        let mut held = motor_json();
+        held["folded"] = json!([{"date": "2027-01-13", "device": "pc00", "keys": {}}]);
+        write(&src, MOTOR_MAP_FILE, &held);
+        let closed = parse_bundle(&build_bundle(&src, "t", 1).unwrap()).unwrap();
+        assert_eq!(closed.schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(CURRENT_SCHEMA_VERSION > PLAIN_SCHEMA_VERSION);
+        // Only a dated copy holds it (the live map was deleted): still closed.
+        std::fs::remove_file(src.join(MOTOR_MAP_FILE)).unwrap();
+        std::fs::create_dir_all(src.join(SNAPSHOTS_DIR)).unwrap();
+        write(&src.join(SNAPSHOTS_DIR), "2027-01-14.json", &held);
+        let snap = parse_bundle(&build_bundle(&src, "t", 1).unwrap()).unwrap();
+        assert_eq!(snap.schema_version, CURRENT_SCHEMA_VERSION);
     }
 
     #[test]

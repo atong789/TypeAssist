@@ -48,7 +48,7 @@ use behavioural_model::{BehaviouralModel, InputEvent, OutboundCommand};
 
 use crate::accept_taps::{self, Close, TapLedger, Verdict, TAPS_FILE};
 use crate::rhythm_store::{self, RHYTHM_FILE};
-use correction_engine::stats_ledger::{self, StatsLedger};
+use correction_engine::stats_ledger::{self, DayTotals, StatsLedger};
 use correction_engine::{
     classify_slip, decide, has_motor_evidence, is_blocked_word, measure_token_motor, normalize_word,
     ranked_known_candidates, score_candidates, should_log, target_is_recordable, AnchorState, AnchorTracker,
@@ -328,6 +328,13 @@ pub enum EngineControl {
     /// Write everything unsaved now, then answer on `done`. Used before quit,
     /// backup and reading the stores back.
     Flush { done: std::sync::mpsc::Sender<()> },
+    /// Merge another device's stats file into this one (see `stats_import`):
+    /// union the ledger, fold only the new counts into the motor map, never
+    /// replace. Answers with a one-line summary.
+    ImportStats {
+        path: String,
+        done: std::sync::mpsc::Sender<Result<String, String>>,
+    },
     /// Suppress / resume LEXICON credit. While paused, every
     /// `note_record` call is a no-op (see
     /// [`correction_engine::LexiconProposer::set_credit_paused`]) —
@@ -2971,25 +2978,89 @@ fn flush_word_freq(
 /// **replace, never merge**). The decay timestamps came over verbatim, so decay
 /// continues the backup's curve rather than resetting to now. Runs only on the
 /// engine task (the sole writer), so no flush interleaves.
-/// Move the motor map's new writes into the stats ledger, each under the local
-/// day it happened and this install's id. The map pushes every write itself, so
-/// this is the only place the ledger is fed (see `stats_ledger`). Never drops a
-/// write: with no id to file under, they wait in the map's tap for the next call.
-fn drain_stats(motor_map: &mut MotorMap, stats: &mut StatsLedger, device: &mut Option<String>) {
+/// This install's id for the stats ledger, resolved only when there is something
+/// to file: a run in which nothing was typed creates no `device_id`.
+fn stats_device_id(dir: Option<PathBuf>, device: &mut Option<String>) -> Option<&str> {
     if device.is_none() {
-        *device = match typeassist_dir() {
+        *device = match dir {
             // No data directory at all (HOME unset): nothing is saved either, so
             // an in-memory label keeps the run's counts reconcilable.
             None => Some("unsaved".to_string()),
             Some(dir) => crate::resolution_diary::device_id_for_stats(&dir, now_ms()),
         };
     }
-    let Some(dev) = device.as_deref() else {
+    device.as_deref()
+}
+
+/// Move the motor map's new writes into the stats ledger, each under the local
+/// day it happened and this install's id. The map pushes every write itself, so
+/// this is the only place the ledger's counts are fed (see `stats_ledger`). Never
+/// drops a write: with no id to file under, they wait in the tap for next time.
+fn drain_stats(motor_map: &mut MotorMap, stats: &mut StatsLedger, device: &mut Option<String>) {
+    if !motor_map.tap_pending() {
+        return;
+    }
+    let Some(dev) = stats_device_id(typeassist_dir(), device) else {
         return;
     };
     for b in motor_map.drain_tap() {
         stats.record(&local_date(b.at), dev, b.kind);
     }
+}
+
+fn day_totals(words: u64, coord: u64, precis: u64) -> DayTotals {
+    DayTotals {
+        words,
+        slips: coord + precis,
+        coord,
+        precis,
+    }
+}
+
+/// Put the current day's word totals on this device's ledger row. Call before the
+/// tally can roll to a new day.
+fn note_totals(tally: &DailyTally, stats: &mut StatsLedger, device: &mut Option<String>) {
+    if tally.words == 0 {
+        return;
+    }
+    if let Some(dev) = stats_device_id(typeassist_dir(), device) {
+        stats.set_totals(
+            &tally.date_str(),
+            dev,
+            day_totals(tally.words, tally.coord, tally.precis),
+        );
+    }
+}
+
+/// Rows written before the ledger carried word totals get them from the progress
+/// history, for this device's own days only. Creates no row and no id.
+fn backfill_totals(stats: &mut StatsLedger, dir: &Path) {
+    let Some(dev) = crate::resolution_diary::existing_device_id(dir) else {
+        return;
+    };
+    if stats.file.rows.iter().all(|r| r.device != dev || r.totals.is_some()) {
+        return;
+    }
+    let days: Vec<(String, DayTotals)> = read_progress_days(&dir.join("progress_snapshots.json"))
+        .into_iter()
+        .map(|e| (e.date, day_totals(e.words, e.coord, e.precis)))
+        .collect();
+    stats.backfill_totals(&dev, &days);
+}
+
+/// The instant a ledger date's typing is taken to have happened when only the day
+/// is known: local noon. `None` for a date the calendar doesn't have.
+fn local_noon_ms(date: &str) -> Option<u64> {
+    let mut parts = date.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if !(1970..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let utc_noon = epoch_ms_from_ymd(y, m, d) + 43_200_000;
+    let noon = (utc_noon as i64 - local_utc_offset_secs(utc_noon) * 1000).max(0) as u64;
+    (local_date(noon) == date).then_some(noon)
 }
 
 fn restore_from_backup(
@@ -3946,6 +4017,9 @@ pub fn spawn<R: Runtime>(
             .as_deref()
             .map(stats_ledger::load)
             .unwrap_or_default();
+        if let Some(dir) = typeassist_dir() {
+            backfill_totals(&mut stats, &dir);
+        }
         let mut stats_device: Option<String> = None;
         let mut last_stats_save_ms: u64 = 0;
         // C5e local vocabulary tally — counts is_known words the user types
@@ -5965,12 +6039,48 @@ pub fn spawn<R: Runtime>(
                                 bubbles.taps.save(path);
                             }
                             drain_stats(&mut motor_map, &mut stats, &mut stats_device);
+                            note_totals(&tally, &mut stats, &mut stats_device);
                             if let Some(path) = stats_path.as_deref() {
                                 stats_ledger::save(&mut stats, path);
                             }
                             tick_progress(&mut tally, progress_path.as_deref(), now, &mut 0);
                             tracing::info!("FLUSHED");
                             let _ = done.send(());
+                        }
+                        EngineControl::ImportStats { path, done } => {
+                            // Sole writer. This device's own writes are filed first so
+                            // the merge sees them; then validate-all, copy aside, fold.
+                            drain_stats(&mut motor_map, &mut stats, &mut stats_device);
+                            note_totals(&tally, &mut stats, &mut stats_device);
+                            let result = match typeassist_dir() {
+                                None => Err("no data directory".to_string()),
+                                Some(dir) => match stats_device_id(Some(dir.clone()), &mut stats_device) {
+                                    None => Err("no device id".to_string()),
+                                    Some(own) => crate::stats_import::run(
+                                        &dir,
+                                        Path::new(&path),
+                                        &mut motor_map,
+                                        &mut stats,
+                                        own,
+                                        local_noon_ms,
+                                        now_ms(),
+                                    ),
+                                },
+                            };
+                            let answer = result.map(|r| {
+                                format!(
+                                    "rows read {} (added {}, raised {}, unchanged {}); folded {} correct, {} misses",
+                                    r.merge.read, r.merge.added, r.merge.raised, r.merge.unchanged,
+                                    r.folded.correct, r.folded.miss
+                                )
+                            });
+                            if answer.is_ok() {
+                                let _ = app_handle.emit(
+                                    EVT_MOTOR_STABILITY,
+                                    motor_map.stability_report(WEAKEST_PREVIEW_N),
+                                );
+                            }
+                            let _ = done.send(answer);
                         }
                         EngineControl::ResetLexicon => {
                             // True engine-side wipe — distinct from a
@@ -6606,6 +6716,8 @@ pub fn spawn<R: Runtime>(
                     // reconciliation never sees a stale ledger), write on the
                     // learning cadence.
                     drain_stats(&mut motor_map, &mut stats, &mut stats_device);
+                    // Word totals too, before `tick_progress` can roll the day.
+                    note_totals(&tally, &mut stats, &mut stats_device);
                     if let Some(path) = stats_path.as_deref() {
                         if now_ms().saturating_sub(last_stats_save_ms) >= LEARNING_FLUSH_INTERVAL_MS
                             && stats_ledger::save(&mut stats, path)
@@ -6894,6 +7006,7 @@ pub fn spawn<R: Runtime>(
             bubbles.taps.save(path);
         }
         drain_stats(&mut motor_map, &mut stats, &mut stats_device);
+        note_totals(&tally, &mut stats, &mut stats_device);
         if let Some(path) = stats_path.as_deref() {
             stats_ledger::save(&mut stats, path);
         }
@@ -7416,6 +7529,73 @@ mod tests {
         // Nothing left behind to be drained twice.
         drain_stats(&mut map, &mut stats, &mut device);
         assert!(stats.reconciles(kept_total, slip_total));
+    }
+
+    #[test]
+    fn a_ledger_date_maps_to_local_noon_and_impossible_dates_are_refused() {
+        let noon = local_noon_ms("2027-01-14").expect("a real date");
+        assert_eq!(local_date(noon), "2027-01-14");
+        // Half a day either side is still the same local day (±1h for DST).
+        assert_eq!(local_date(noon - 10 * 3_600_000), "2027-01-14");
+        assert_eq!(local_date(noon + 10 * 3_600_000), "2027-01-14");
+        assert!(local_noon_ms("2027-02-30").is_none());
+        assert!(local_noon_ms("soon").is_none());
+    }
+
+    #[test]
+    fn nothing_typed_means_no_device_id_and_no_ledger_row() {
+        let mut map = MotorMap::new();
+        map.enable_tap();
+        let mut stats = StatsLedger::default();
+        let mut device: Option<String> = None;
+        drain_stats(&mut map, &mut stats, &mut device);
+        note_totals(&DailyTally::new((2027, 1, 14)), &mut stats, &mut device);
+        assert!(device.is_none(), "an idle run must not create an id");
+        assert!(stats.file.rows.is_empty() && !stats.has_unsaved());
+    }
+
+    #[test]
+    fn todays_word_totals_ride_the_ledger_row_and_old_rows_are_backfilled() {
+        let mut stats = StatsLedger::default();
+        let mut device = Some("abcdef0123456789".to_string());
+        let mut tally = DailyTally::new((2027, 1, 14));
+        tally.words = 120;
+        tally.coord = 1;
+        tally.precis = 3;
+        tally.slips = 4;
+        note_totals(&tally, &mut stats, &mut device);
+        let row = stats.row("2027-01-14", "abcdef0123456789").expect("a row");
+        assert_eq!(row.totals, Some(day_totals(120, 1, 3)));
+
+        // A version-1 row (no totals) takes the progress history's, own device only.
+        let d = std::env::temp_dir().join(format!("tcd-backfill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("device_id"), "abcdef0123456789").unwrap();
+        std::fs::write(
+            d.join("progress_snapshots.json"),
+            r#"{"version":1,"days":[{"date":"2027-01-10","words":900,"slips":27,"coord":2,"precis":25},{"date":"2027-01-11","words":5,"slips":0,"coord":0,"precis":0}]}"#,
+        )
+        .unwrap();
+        let mut old = StatsLedger::default();
+        old.record("2027-01-10", "abcdef0123456789", correction_engine::motor_map::BumpKind::Correct('a'));
+        old.record("2027-01-10", "ffff0000ffff0000", correction_engine::motor_map::BumpKind::Correct('a'));
+        backfill_totals(&mut old, &d);
+        assert_eq!(old.row("2027-01-10", "abcdef0123456789").unwrap().totals, Some(day_totals(900, 2, 25)));
+        assert_eq!(old.row("2027-01-10", "ffff0000ffff0000").unwrap().totals, None, "another device's day");
+        assert!(old.row("2027-01-11", "abcdef0123456789").is_none(), "backfill creates no row");
+    }
+
+    #[test]
+    fn word_totals_and_imports_are_wired_into_the_engine() {
+        let src = include_str!("engine.rs");
+        let live = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        // watchdog, flush, quit, import.
+        assert_eq!(live.matches("note_totals(&tally, &mut stats, &mut stats_device);").count(), 4);
+        let watchdog = live.find("// Word totals too, before `tick_progress` can roll the day.").unwrap();
+        assert!(live[watchdog..].find("tick_progress(").is_some());
+        assert!(live.contains("backfill_totals(&mut stats, &dir);"));
+        assert!(live.contains("crate::stats_import::run("));
     }
 
     #[test]
