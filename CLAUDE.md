@@ -165,7 +165,7 @@ TypeAssist surfaces insight across three surfaces — **Today**, **Progress**, *
 
 ### Progress — the menu-bar dashboard (Statistics + Impact)
 
-A menu-bar dashboard so the user reads their own typing data without Console.app. Its own webview window (label `progress`), mirroring Practice Mode: tray-anchored, click-away to close, no Dock icon, fixed **400×600** — sized so the Impact glance (top 5 Coordination + top 5 Precision + the footer link) fits without internal scroll; longer content (e.g. Statistics) still scrolls within the panel region. Reloads its data each open. Reduce Motion honored by construction (no tab-switch animation — the highlight jumps). Lives in `apps/tauri/src/routes/ProgressPanel.svelte`; reads via the `read_word_patterns` / `read_progress_stats` Tauri commands. **Read-only** — it reads and reports; nothing on this panel changes anything or acts on the user's typing.
+A menu-bar dashboard so the user reads their own typing data without Console.app. Its own webview window (label `progress`), mirroring Practice Mode: tray-anchored, click-away to close, no Dock icon, fixed **400×600** — sized so the Impact glance (top 5 Coordination + top 5 Precision + the footer link) fits without internal scroll; longer content (e.g. Statistics) still scrolls within the panel region. Reloads its data each open. Reduce Motion honored by construction (no tab-switch animation — the highlight jumps). Lives in `apps/tauri/src/routes/ProgressPanel.svelte`; reads via the `read_word_patterns` / `read_progress_stats` Tauri commands. **Read-only** — it reads and reports; nothing on this panel changes anything or acts on the user's typing. *(One planned exception, not yet built: the opt-in WPM toggle, which changes only what is displayed — see **WPM amendment** below.)*
 
 - **Navigation — one-hand, no chords (hard rule).** Segmented control `Statistics | Impact`: switch by click, or single key `1`/`2` or `←`/`→` — **never** a modifier combo. Scroll = wheel/trackpad or single `↑`/`↓`/space. The keyboard focus ring follows the selected tab (roving tabindex) — ring and visible tab always agree.
 
@@ -190,7 +190,20 @@ A menu-bar dashboard so the user reads their own typing data without Console.app
 - The live model (`motor_map.json`, `word_patterns.json`) keeps **decaying** (~30-day half-life) so correction reflects how the user types *now*; the snapshot file is **history** and is never decayed.
 - All dev/test runs use the **`TYPEASSIST_DATA_DIR`** scratch valve so a build under test never writes real `~/.typeassist` (two writers on recovery data is a Principle #6/#8 hazard).
 
-- **Future (not this phase):** "**slips smoothed for you**" (a count of silent corrections, framed as *help given*) lands once correction is live; the **clean-rate** framing ("landed clean 88% this week") and the opt-in **therapist export** (v2 footer) read back this same accumulated history; the footer restates the on-device privacy promise. **Never on this surface, ever:** WPM, streaks, daily scores, comparison to other users, goals/targets, prescriptions.
+- **Future (not this phase):** "**slips smoothed for you**" (a count of silent corrections, framed as *help given*) lands once correction is live; the **clean-rate** framing ("landed clean 88% this week") and the opt-in **therapist export** (v2 footer) read back this same accumulated history; the footer restates the on-device privacy promise. **Never on this surface, ever:** streaks, daily scores, comparison to other users, goals/targets, prescriptions. **WPM** is also never shown, with the single opt-in exception below.
+
+#### WPM amendment — opt-in speed line (design intent · **NOT YET IMPLEMENTED** · lands with the step-4 Progress UI)
+
+**Nothing computes or shows WPM today, and until the step-4 UI ships the rule in force is: no WPM anywhere.** This records what that UI may add.
+
+- **Off by default. Accuracy stays the focus** — someone who never turns it on sees no speed anywhere.
+- **The user opts in with a toggle in the dropdown** (the menu-bar Progress panel): a discrete on/off control, never a slider (Principle #5), meeting the accessibility standards above.
+- **When on:** the dropdown shows **current WPM as a single line**. The **full WPM trend lives in the app's Progress screen**, not the dropdown.
+- **WPM is the only speed metric, and only while the user has it on.** No other speed measure is added. **Streaks, scores, targets and goals stay banned entirely**, on or off.
+- **A neutral trend, never pressure or a goal:** no "faster is better", no target or goal line, no praise or warning, a single neutral colour (*Mirror, not scoreboard*). A user's speed is reported, never graded.
+- **It changes the Progress surfaces only.** Today, the bubble, Practice / Warm-up (no WPM, as below) and the insight sentences stay free of speed.
+- **Data:** timing continues to come from `typing_rhythm.json`; no new capture, and nothing leaves the device (Principle #8).
+- **Open for the step-4 proposal (undecided):** how WPM is defined from that file, and what "current" means. Its word totals (by length × commonness) time a word from first key down to last key up and leave out interrupted and edited words, so a figure built only from them is speed *inside* words and would read higher than a conventional WPM. Long words also share one length bucket. Whatever is chosen, the line must say what it counts. If the on/off preference is stored in a file, that file goes in the data manifest.
 
 ### Practice — opt-in "breathing exercise for the affected hand" (menu-bar panel)
 
