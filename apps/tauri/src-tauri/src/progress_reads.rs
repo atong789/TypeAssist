@@ -105,6 +105,66 @@ pub fn learned_words(dir: &Path) -> Vec<String> {
     correction_engine::read_learned_words(&dir.join(crate::backup::LEARNED_LEXICON_FILE))
 }
 
+/// One insight as the UI will receive it: which rule, and its sentence. No
+/// progress toward a silent rule is ever included.
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+pub struct InsightLine {
+    pub rule: correction_engine::insights::RuleId,
+    pub text: String,
+}
+
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+pub struct InsightsView {
+    pub insights: Vec<InsightLine>,
+    /// Rules speaking now that this machine hasn't shown.
+    pub unseen: Vec<correction_engine::insights::RuleId>,
+}
+
+/// The insights as of `today`, read from the data folder. Never writes, moves or
+/// freezes a file: an absent or unreadable ledger is simply silence.
+pub fn read_insights(dir: &std::path::Path, today: &str) -> InsightsView {
+    use correction_engine::{insights, insights_copy, insights_seen, stats_ledger};
+    let ledger = std::fs::read(dir.join(stats_ledger::STATS_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .and_then(|v| stats_ledger::parse_incoming(v).ok())
+        .unwrap_or_default();
+    let speaking = insights::insights(&ledger, today);
+    let rules: Vec<_> = speaking.iter().map(insights::Insight::rule).collect();
+    let seen = insights_seen::peek(&dir.join(insights_seen::SEEN_FILE));
+    InsightsView {
+        unseen: seen.unseen(&rules),
+        insights: speaking
+            .iter()
+            .map(|i| InsightLine { rule: i.rule(), text: insights_copy::sentence(i) })
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod insight_read_tests {
+    use super::*;
+
+    #[test]
+    fn a_read_speaks_only_what_is_earned_and_never_writes() {
+        let d = std::env::temp_dir().join(format!("tcd-insights-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(read_insights(&d, "2027-01-15").insights.is_empty());
+        let ledger = r#"{"stats_version":2,"rows":[{"date":"2027-01-14","device":"mac0","keys":{},"totals":{"words":4000,"slips":120,"coord":5,"precis":115}}]}"#;
+        std::fs::write(d.join("stats_ledger.json"), ledger).unwrap();
+        std::fs::write(d.join("insights_seen.json"), "{ broken").unwrap();
+        let v = read_insights(&d, "2027-01-15");
+        assert_eq!(v.insights.len(), 2);
+        assert_eq!(v.unseen.len(), 2);
+        let json = serde_json::to_value(&v).unwrap();
+        assert_eq!(json.as_object().unwrap().keys().collect::<Vec<_>>(), ["insights", "unseen"]);
+        assert_eq!(std::fs::read_to_string(d.join("insights_seen.json")).unwrap(), "{ broken");
+        assert_eq!(std::fs::read_to_string(d.join("stats_ledger.json")).unwrap(), ledger);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2, "nothing new on disk");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -135,6 +135,52 @@ cases are a whole day's typing at one end of it. Measured on synthetic typing.
 | Any other backup | envelope 3 | restores it |
 | Stats ledger | `stats_version` 2 | leaves the file untouched and records no ledger |
 
+## Insights (the rules that read this contract)
+
+`insights(ledger, as_of_date)` is a pure function of the shape above and a local
+date: no clock, OS, network or model, so another build reuses it as is. The
+window is the **28 complete days before `as_of`**; every device's rows for a date
+are summed; only single **letter** keys are considered. Silence is the default.
+
+| Rule id | Speaks when | Says exactly |
+|---|---|---|
+| `first_read` | `totals.words` ≥ 3,000 **and** `totals.slips` ≥ 100 | slips of words, and the percentage |
+| `split` | `first_read` speaks | precision and coordination counts; "most" for a side at ≥ 60 %, otherwise a mix |
+| `keys` | a letter counted ≥ 20 times, with ≥ 8 `miss`, whose miss rate's one-sided Wilson bound (z = 3.3) is above the letters' overall rate; at most 3, most misses first | each letter's `miss` of times counted |
+| `pair` | `miss[B]` of intended A ≥ 8 **and** ≥ 50 % of all A's misses; the largest | "meant A, came out B", n of m. Directed |
+| `change` | the two latest complete 7-day buckets (counted from 1970-01-01), each ≥ 4,000 words over ≥ 3 typing days, with rates further apart than their days wander (95 %, Student's t, spread never below that of independent words) | both weeks' percentage and counts |
+
+**What a slip is** (`totals`): a word corrected by a small letter change —
+coordination is two neighbouring letters swapped; precision is any other (a
+wrong, extra or missing letter). `keys` and `pair` see only `miss` (a letter that
+came out as another key): **dropped, doubled and swapped letters are not in
+them**, and the sentences say so.
+
+Why z = 3.3: with about 26 letters tested at once, it keeps the chance of naming
+*any* letter when all are alike under 5 % (about 4 % in simulation; "merely above
+average" would name one essentially always). With nothing changing and days that
+wander, `change` spoke in 3.3 % of simulated week pairs.
+
+**Wording.** Every sentence lives in `insights_copy.rs`, states what it counted,
+and never judges, advises, promises or points at a body part (a locked whole-word
+scan covers every template and branch).
+
+### `insights_seen.json`
+
+```json
+{ "version": 1, "earned": [ { "rule_id": "keys", "first_earned_at": 1796000000000, "seen_at": 1796000500000 } ] }
+```
+
+Rule ids and times only; unknown ids or fields refuse the file. A rule is recorded
+the first time it speaks. `seen_at` is when **this** machine showed it. "New" is
+only ever a rule speaking **now** with no `seen_at`, so nothing silent can be
+anticipated. A rule that stops speaking just isn't listed; when it returns it is
+not new again (and, because records are per rule, a different letter, pair or
+week doesn't make it new either). Across machines the earned sets **union**,
+earliest `first_earned_at` winning; `seen_at` never travels through an import. It
+rides in backups (a restore replaces it); a bare ledger file carries none. Builds
+before it ignore it.
+
 ## Where it lives and how it travels
 
 - `~/.typeassist/stats_ledger.json` (honours `TYPEASSIST_DATA_DIR`); the engine is

@@ -747,6 +747,33 @@ async fn import_stats(
     .map_err(|e| e.to_string())?
 }
 
+/// Tauri command: the insights speaking today, and which are new to this Mac.
+/// Read-only. No screen calls it yet.
+#[tauri::command]
+async fn read_insights(app: AppHandle) -> Result<progress_reads::InsightsView, String> {
+    flush_for_command(engine_sender(&app)).await;
+    let dir = typeassist_data_dir().ok_or("no data directory (HOME unset)".to_string())?;
+    Ok(progress_reads::read_insights(&dir, &engine::local_today()))
+}
+
+/// Tauri command: the insights speaking now have been shown. The engine records
+/// it. No screen calls it yet.
+#[tauri::command]
+async fn mark_insights_seen(sender: tauri::State<'_, EngineControlSender>) -> Result<(), String> {
+    let sender = sender.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (done, answered) = std::sync::mpsc::channel();
+        sender
+            .send(EngineControl::MarkInsightsSeen { done })
+            .map_err(|_| "the engine is not running".to_string())?;
+        answered
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the engine did not answer".to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Tauri command: read + validate a backup file WITHOUT touching the live data —
 /// the guarded restore dialog calls this so it can show what it's about to
 /// overwrite (and refuse a bad / newer-schema file) before anything is replaced.
@@ -1551,7 +1578,9 @@ pub fn run() {
             record_diary_consent,
             import_resolution_diary,
             export_resolution_diary,
-            import_stats
+            import_stats,
+            read_insights,
+            mark_insights_seen
         ])
         .on_window_event(|window, event| match event {
             // Menu-bar app: a window's close button / Cmd+W must NOT quit the

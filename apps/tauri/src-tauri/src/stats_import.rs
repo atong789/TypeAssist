@@ -11,6 +11,7 @@
 
 use std::path::Path;
 
+use correction_engine::insights_seen::{self, SeenFile, SEEN_FILE};
 use correction_engine::persist::is_frozen;
 use correction_engine::stats_ledger::{self, ImportReport, StatsLedger, STATS_FILE};
 use correction_engine::MotorMap;
@@ -21,26 +22,33 @@ use crate::backup::{BACKUP_FORMAT, MOTOR_MAP_FILE};
 /// Copies of the map and ledger taken just before an import changed them.
 pub const PRE_IMPORT_DIR: &str = "pre-import";
 
-/// The ledger inside `bytes`: a ledger file, or a backup (only its ledger is
-/// read — importing is not restoring).
-fn incoming_ledger(bytes: &[u8]) -> Result<stats_ledger::StatsFile, String> {
+/// The ledger inside `bytes`: a ledger file, or a backup (only its ledger and its
+/// record of which insights have been earned are read — importing is not
+/// restoring). Everything is checked before anything is used.
+fn incoming_data(bytes: &[u8]) -> Result<(stats_ledger::StatsFile, Option<SeenFile>), String> {
     let value: Value =
         serde_json::from_slice(bytes).map_err(|e| format!("not a readable file: {e}"))?;
-    let ledger = if value.get("format").and_then(Value::as_str) == Some(BACKUP_FORMAT) {
-        crate::backup::parse_bundle(bytes)?
-            .data
-            .stats_ledger
-            .ok_or("this backup holds no stats ledger")?
-    } else {
-        value
-    };
-    stats_ledger::parse_incoming(ledger)
+    if value.get("format").and_then(Value::as_str) != Some(BACKUP_FORMAT) {
+        return Ok((stats_ledger::parse_incoming(value)?, None));
+    }
+    let data = crate::backup::parse_bundle(bytes)?.data;
+    let ledger = data.stats_ledger.ok_or("this backup holds no stats ledger")?;
+    let seen = data.insights_seen.map(insights_seen::parse).transpose()?;
+    Ok((stats_ledger::parse_incoming(ledger)?, seen))
+}
+
+/// Union the other machine's earned insights into this one's record and save it.
+fn merge_seen(dir: &Path, seen: &mut SeenFile, theirs: Option<&SeenFile>) {
+    if let Some(theirs) = theirs {
+        seen.merge_earned(theirs);
+        insights_seen::save(seen, &dir.join(SEEN_FILE));
+    }
 }
 
 fn keep_copy(dir: &Path, now: u64) -> Result<(), String> {
     let to = dir.join(PRE_IMPORT_DIR).join(now.to_string());
     std::fs::create_dir_all(&to).map_err(|e| format!("could not keep a safety copy: {e}"))?;
-    for name in [MOTOR_MAP_FILE, STATS_FILE] {
+    for name in [MOTOR_MAP_FILE, STATS_FILE, SEEN_FILE] {
         let from = dir.join(name);
         if from.exists() {
             std::fs::copy(&from, to.join(name))
@@ -58,12 +66,13 @@ pub fn run(
     incoming: &Path,
     map: &mut MotorMap,
     stats: &mut StatsLedger,
+    seen: &mut SeenFile,
     own_device: &str,
     day_instant: impl Fn(&str) -> Option<u64>,
     now: u64,
 ) -> Result<ImportReport, String> {
     let bytes = std::fs::read(incoming).map_err(|e| format!("could not read the file: {e}"))?;
-    let file = incoming_ledger(&bytes)?;
+    let (file, their_seen) = incoming_data(&bytes)?;
     let map_path = dir.join(MOTOR_MAP_FILE);
     let stats_path = dir.join(STATS_FILE);
     if is_frozen(&map_path) || is_frozen(&stats_path) {
@@ -94,7 +103,8 @@ pub fn run(
         return Err("the import did not add up; nothing was changed".into());
     }
     if !new_stats.has_unsaved() && report.folded == Default::default() {
-        return Ok(report); // already have all of it
+        merge_seen(dir, seen, their_seen.as_ref());
+        return Ok(report); // already have all of the typing
     }
 
     keep_copy(dir, now)?;
@@ -107,6 +117,7 @@ pub fn run(
     // If this write fails the ledger stays unsaved and is retried on the cadence.
     stats_ledger::save(&mut new_stats, &stats_path);
     *stats = new_stats;
+    merge_seen(dir, seen, their_seen.as_ref());
     Ok(report)
 }
 
@@ -161,7 +172,7 @@ mod tests {
         let inc = d.join("incoming.json");
         std::fs::write(&inc, other().to_string()).unwrap();
 
-        let r = run(&d, &inc, &mut map, &mut stats, "mac0", noon, NOW).unwrap();
+        let r = run(&d, &inc, &mut map, &mut stats, &mut SeenFile::default(), "mac0", noon, NOW).unwrap();
         assert_eq!((r.folded.correct, r.folded.miss, r.merge.added), (30, 2, 1));
         let after = read(d.join(MOTOR_MAP_FILE));
         assert!(after["dists"]["e"]["correct_count"].as_f64().unwrap() > 29.0);
@@ -174,7 +185,7 @@ mod tests {
         // Reload both from disk and import the same file again: nothing moves.
         let mut map2 = MotorMap::load_from(&d.join(MOTOR_MAP_FILE)).unwrap();
         let mut stats2 = stats_ledger::load(&d.join(STATS_FILE));
-        let again = run(&d, &inc, &mut map2, &mut stats2, "mac0", noon, NOW + 1).unwrap();
+        let again = run(&d, &inc, &mut map2, &mut stats2, &mut SeenFile::default(), "mac0", noon, NOW + 1).unwrap();
         assert_eq!(again.folded, Default::default());
         assert_eq!(again.merge.unchanged, 1);
         assert_eq!(read(d.join(MOTOR_MAP_FILE)), after);
@@ -190,13 +201,13 @@ mod tests {
         let old_ledger = std::fs::read(d.join(STATS_FILE)).unwrap();
         let inc = d.join("incoming.json");
         std::fs::write(&inc, other().to_string()).unwrap();
-        run(&d, &inc, &mut map, &mut stats, "mac0", noon, NOW).unwrap();
+        run(&d, &inc, &mut map, &mut stats, &mut SeenFile::default(), "mac0", noon, NOW).unwrap();
         let after = read(d.join(MOTOR_MAP_FILE));
         std::fs::write(d.join(STATS_FILE), old_ledger).unwrap(); // ledger write "lost"
 
         let mut map2 = MotorMap::load_from(&d.join(MOTOR_MAP_FILE)).unwrap();
         let mut stats2 = stats_ledger::load(&d.join(STATS_FILE));
-        let r = run(&d, &inc, &mut map2, &mut stats2, "mac0", noon, NOW + 1).unwrap();
+        let r = run(&d, &inc, &mut map2, &mut stats2, &mut SeenFile::default(), "mac0", noon, NOW + 1).unwrap();
         assert_eq!(r.folded, Default::default(), "already in the map");
         assert_eq!(read(d.join(MOTOR_MAP_FILE))["dists"], after["dists"]);
         assert_eq!(stats2.file.rows.len(), 2, "and the ledger catches up");
@@ -218,7 +229,7 @@ mod tests {
         newer["rows"][0]["keys"] = json!({"e": {"correct": 40}});
         let inc = d.join("incoming.json");
         std::fs::write(&inc, newer.to_string()).unwrap();
-        let r = run(&d, &inc, &mut map, &mut stats, "mac0", noon, NOW).unwrap();
+        let r = run(&d, &inc, &mut map, &mut stats, &mut SeenFile::default(), "mac0", noon, NOW).unwrap();
         assert_eq!(r.folded.correct, 10, "only the ten the restore didn't bring");
     }
 
@@ -230,7 +241,7 @@ mod tests {
         let bundle = json!({"format": BACKUP_FORMAT, "schema_version": 3,
             "data": {"stats_ledger": other(), "motor_map": {"version": 2, "dists": {}, "last_now": 0, "total_observations": 0}}});
         std::fs::write(&inc, bundle.to_string()).unwrap();
-        let r = run(&d, &inc, &mut map, &mut stats, "mac0", noon, NOW).unwrap();
+        let r = run(&d, &inc, &mut map, &mut stats, &mut SeenFile::default(), "mac0", noon, NOW).unwrap();
         assert_eq!(r.folded.correct, 30);
         assert!(read(d.join(MOTOR_MAP_FILE))["dists"]["w"].is_object(), "the bundle's empty map replaced nothing");
     }
@@ -253,7 +264,7 @@ mod tests {
         for (i, v) in [half, newer, bad_date, bad_sum, json!({"nope": 1})].into_iter().enumerate() {
             let inc = d.join(format!("bad{i}.json"));
             std::fs::write(&inc, v.to_string()).unwrap();
-            assert!(run(&d, &inc, &mut map, &mut stats, "mac0", noon, NOW).is_err(), "case {i}");
+            assert!(run(&d, &inc, &mut map, &mut stats, &mut SeenFile::default(), "mac0", noon, NOW).is_err(), "case {i}");
         }
         assert_eq!(std::fs::read(d.join(MOTOR_MAP_FILE)).unwrap(), map_bytes);
         assert_eq!(std::fs::read(d.join(STATS_FILE)).unwrap(), ledger_bytes);
@@ -272,10 +283,40 @@ mod tests {
         let ledger_bytes = std::fs::read(d.join(STATS_FILE)).unwrap();
         // A directory where the map's temp file goes: the durable write fails.
         std::fs::create_dir_all(d.join("motor_map.json.tmp")).unwrap();
-        assert!(run(&d, &inc, &mut map, &mut stats, "mac0", noon, NOW).is_err());
+        assert!(run(&d, &inc, &mut map, &mut stats, &mut SeenFile::default(), "mac0", noon, NOW).is_err());
         assert_eq!(std::fs::read(d.join(STATS_FILE)).unwrap(), ledger_bytes);
         assert_eq!(stats.file.rows.len(), 1);
         assert!(!map.holds_imported_counts(), "memory untouched too");
+    }
+
+    #[test]
+    fn a_backup_brings_the_other_machines_earned_insights_and_a_bad_record_refuses_all() {
+        use correction_engine::insights::RuleId::{Keys, Pair};
+        let d = scratch("seen");
+        let (mut map, mut stats) = local(&d);
+        let mut seen = SeenFile::default();
+        seen.earn(&[Keys], 500);
+        let bundle = |record: Value| {
+            json!({"format": BACKUP_FORMAT, "schema_version": 3,
+                "data": {"stats_ledger": other(), "insights_seen": record}})
+        };
+        let inc = d.join("backup.json");
+        let ledger_bytes = std::fs::read(d.join(STATS_FILE)).unwrap();
+        std::fs::write(&inc, bundle(json!({"version": 1, "earned": [{"rule_id": "typed words", "first_earned_at": 1}]})).to_string()).unwrap();
+        assert!(run(&d, &inc, &mut map, &mut stats, &mut seen, "mac0", noon, NOW).is_err());
+        assert_eq!(std::fs::read(d.join(STATS_FILE)).unwrap(), ledger_bytes);
+
+        let record = json!({"version": 1, "earned": [
+            {"rule_id": "keys", "first_earned_at": 100, "seen_at": 200},
+            {"rule_id": "pair", "first_earned_at": 300, "seen_at": 301}]});
+        std::fs::write(&inc, bundle(record).to_string()).unwrap();
+        for pass in 0..2 {
+            run(&d, &inc, &mut map, &mut stats, &mut seen, "mac0", noon, NOW + pass).unwrap();
+            assert_eq!(seen.get(Keys).unwrap().first_earned_at, 100, "earliest wins");
+            assert_eq!(seen.get(Pair).unwrap().first_earned_at, 300);
+            assert_eq!(seen.get(Pair).unwrap().seen_at, None, "shown there, not here");
+            assert_eq!(read(d.join(SEEN_FILE))["earned"].as_array().unwrap().len(), 2);
+        }
     }
 
     #[test]
@@ -285,7 +326,7 @@ mod tests {
         let inc = d.join("incoming.json");
         std::fs::write(&inc, other().to_string()).unwrap();
         correction_engine::persist::freeze(&d.join(MOTOR_MAP_FILE));
-        assert!(run(&d, &inc, &mut map, &mut stats, "mac0", noon, NOW).is_err());
+        assert!(run(&d, &inc, &mut map, &mut stats, &mut SeenFile::default(), "mac0", noon, NOW).is_err());
         assert_eq!(stats.file.rows.len(), 1);
     }
 }

@@ -123,6 +123,10 @@ pub struct BackupData {
     /// only. Absent in older bundles (it restores as empty).
     #[serde(default)]
     pub stats_ledger: Option<Value>,
+    /// Which insight rules have spoken (`insights_seen.json`): rule ids and
+    /// times only. Absent in older bundles.
+    #[serde(default)]
+    pub insights_seen: Option<Value>,
 }
 
 /// True if the live map or any dated copy holds counts imported from elsewhere.
@@ -209,6 +213,7 @@ pub fn build_bundle(data_dir: &Path, app_version: &str, created_ms: u64) -> Resu
             typing_rhythm: read_json(&data_dir.join(crate::rhythm_store::RHYTHM_FILE)),
             accept_taps: read_json(&data_dir.join(crate::accept_taps::TAPS_FILE)),
             stats_ledger: read_json(&data_dir.join(correction_engine::stats_ledger::STATS_FILE)),
+            insights_seen: read_json(&data_dir.join(correction_engine::insights_seen::SEEN_FILE)),
         },
     };
     let mut bundle = bundle;
@@ -328,6 +333,7 @@ fn clear_learned(data_dir: &Path) -> io::Result<()> {
     remove_if_present(&data_dir.join(crate::rhythm_store::RHYTHM_FILE))?;
     remove_if_present(&data_dir.join(crate::accept_taps::TAPS_FILE))?;
     remove_if_present(&data_dir.join(correction_engine::stats_ledger::STATS_FILE))?;
+    remove_if_present(&data_dir.join(correction_engine::insights_seen::SEEN_FILE))?;
     remove_dir_if_present(&data_dir.join(SNAPSHOTS_DIR))?;
     remove_dir_if_present(&data_dir.join(WORD_FREQ_SNAPSHOTS_DIR))?;
     Ok(())
@@ -372,6 +378,9 @@ pub fn apply_bundle(bundle: &BackupBundle, data_dir: &Path) -> Result<(), String
     }
     if let Some(v) = &bundle.data.stats_ledger {
         write_value(&data_dir.join(correction_engine::stats_ledger::STATS_FILE), v)?;
+    }
+    if let Some(v) = &bundle.data.insights_seen {
+        write_value(&data_dir.join(correction_engine::insights_seen::SEEN_FILE), v)?;
     }
     if let Some(v) = &bundle.data.motor_map {
         write_value(&data_dir.join(MOTOR_MAP_FILE), v)?;
@@ -684,6 +693,26 @@ mod tests {
         write(&src.join(SNAPSHOTS_DIR), "2027-01-14.json", &held);
         let snap = parse_bundle(&build_bundle(&src, "t", 1).unwrap()).unwrap();
         assert_eq!(snap.schema_version, CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn the_insight_record_rides_the_backup_and_is_deleted_with_the_rest() {
+        use correction_engine::insights_seen::SEEN_FILE;
+        let record = json!({"version": 1, "earned": [{"rule_id": "first_read", "first_earned_at": 5}]});
+        let src = temp_dir("seen-src");
+        write(&src, MOTOR_MAP_FILE, &motor_json());
+        write(&src, SEEN_FILE, &record);
+        let bundle = parse_bundle(&build_bundle(&src, "t", 1).unwrap()).unwrap();
+        assert_eq!(bundle.data.insights_seen.as_ref(), Some(&record));
+        let dst = temp_dir("seen-dst");
+        apply_bundle(&bundle, &dst).unwrap();
+        assert!(dst.join(SEEN_FILE).exists());
+        let none = json!({"format": BACKUP_FORMAT, "schema_version": 3, "data": {}});
+        apply_bundle(&parse_bundle(&serde_json::to_vec(&none).unwrap()).unwrap(), &dst).unwrap();
+        assert!(!dst.join(SEEN_FILE).exists(), "restore replaces");
+        write(&dst, SEEN_FILE, &record);
+        delete_all_data(&dst).unwrap();
+        assert!(!dst.join(SEEN_FILE).exists(), "delete-all must remove it");
     }
 
     #[test]

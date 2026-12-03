@@ -48,6 +48,8 @@ use behavioural_model::{BehaviouralModel, InputEvent, OutboundCommand};
 
 use crate::accept_taps::{self, Close, TapLedger, Verdict, TAPS_FILE};
 use crate::rhythm_store::{self, RHYTHM_FILE};
+use correction_engine::insights;
+use correction_engine::insights_seen::{self, SeenFile};
 use correction_engine::stats_ledger::{self, DayTotals, StatsLedger};
 use correction_engine::{
     classify_slip, decide, has_motor_evidence, is_blocked_word, measure_token_motor, normalize_word,
@@ -335,6 +337,9 @@ pub enum EngineControl {
         path: String,
         done: std::sync::mpsc::Sender<Result<String, String>>,
     },
+    /// The person has just been shown the insights speaking now: mark those (and
+    /// only those) seen on this machine.
+    MarkInsightsSeen { done: std::sync::mpsc::Sender<()> },
     /// Suppress / resume LEXICON credit. While paused, every
     /// `note_record` call is a no-op (see
     /// [`correction_engine::LexiconProposer::set_credit_paused`]) —
@@ -3032,6 +3037,28 @@ fn note_totals(tally: &DailyTally, stats: &mut StatsLedger, device: &mut Option<
     }
 }
 
+/// Run the insight rules on the ledger as of today and record any rule speaking
+/// for the first time. Pure rules; only `seen` changes.
+fn earn_insights(stats: &StatsLedger, seen: &mut SeenFile, now: u64) -> insights::Evaluation {
+    let e = insights::evaluate(&stats.file, &local_date(now));
+    seen.earn(&e.rules(), now);
+    e
+}
+
+/// Principle #7: every rule either spoke or was silent for a named reason. Rule
+/// ids and reasons only — never a sentence, key or count.
+fn dump_insights(e: &insights::Evaluation) {
+    tracing::info!("INSIGHT_DUMP spoke={:?} silent={:?}", e.rules(), e.silent);
+    if !e.reconciles() {
+        tracing::warn!("INSIGHT_INTEGRITY_BROKEN spoke={:?} silent={:?}", e.rules(), e.silent);
+    }
+}
+
+/// The local calendar date today, `YYYY-MM-DD` (the insight rules' `as_of`).
+pub(crate) fn local_today() -> String {
+    local_date(now_ms())
+}
+
 /// Rows written before the ledger carried word totals get them from the progress
 /// history, for this device's own days only. Creates no row and no id.
 fn backfill_totals(stats: &mut StatsLedger, dir: &Path) {
@@ -4020,6 +4047,12 @@ pub fn spawn<R: Runtime>(
         if let Some(dir) = typeassist_dir() {
             backfill_totals(&mut stats, &dir);
         }
+        // Which insight rules have ever spoken, and which this Mac has shown.
+        let seen_path = typeassist_dir().map(|d| d.join(insights_seen::SEEN_FILE));
+        let mut seen = seen_path
+            .as_deref()
+            .map(insights_seen::load)
+            .unwrap_or_default();
         let mut stats_device: Option<String> = None;
         let mut last_stats_save_ms: u64 = 0;
         // C5e local vocabulary tally — counts is_known words the user types
@@ -6043,6 +6076,9 @@ pub fn spawn<R: Runtime>(
                             if let Some(path) = stats_path.as_deref() {
                                 stats_ledger::save(&mut stats, path);
                             }
+                            if let Some(path) = seen_path.as_deref() {
+                                insights_seen::save(&mut seen, path);
+                            }
                             tick_progress(&mut tally, progress_path.as_deref(), now, &mut 0);
                             tracing::info!("FLUSHED");
                             let _ = done.send(());
@@ -6061,6 +6097,7 @@ pub fn spawn<R: Runtime>(
                                         Path::new(&path),
                                         &mut motor_map,
                                         &mut stats,
+                                        &mut seen,
                                         own,
                                         local_noon_ms,
                                         now_ms(),
@@ -6075,12 +6112,25 @@ pub fn spawn<R: Runtime>(
                                 )
                             });
                             if answer.is_ok() {
+                                dump_insights(&earn_insights(&stats, &mut seen, now_ms()));
+                                if let Some(path) = seen_path.as_deref() {
+                                    insights_seen::save(&mut seen, path);
+                                }
                                 let _ = app_handle.emit(
                                     EVT_MOTOR_STABILITY,
                                     motor_map.stability_report(WEAKEST_PREVIEW_N),
                                 );
                             }
                             let _ = done.send(answer);
+                        }
+                        EngineControl::MarkInsightsSeen { done } => {
+                            let now = now_ms();
+                            let speaking = earn_insights(&stats, &mut seen, now).rules();
+                            seen.mark_seen(&speaking, now);
+                            if let Some(path) = seen_path.as_deref() {
+                                insights_seen::save(&mut seen, path);
+                            }
+                            let _ = done.send(());
                         }
                         EngineControl::ResetLexicon => {
                             // True engine-side wipe — distinct from a
@@ -6418,6 +6468,10 @@ pub fn spawn<R: Runtime>(
                                         .map(stats_ledger::load)
                                         .unwrap_or_default();
                                     stats.counts = run_counts;
+                                    seen = seen_path
+                                        .as_deref()
+                                        .map(insights_seen::load)
+                                        .unwrap_or_default();
                                     // Timing and its baseline follow the backup.
                                     rhythm = rhythm_path
                                         .as_deref()
@@ -6480,6 +6534,7 @@ pub fn spawn<R: Runtime>(
                                     rhythm = Rhythm::default();
                                     stats = StatsLedger::default();
                                     stats_device = None;
+                                    seen = SeenFile::default();
                                     guess_ledger = GuessLedger::new();
                                     tally = DailyTally::new(local_ymd_from_epoch_ms(now_ms()));
                                     tokenizer.reset_line();
@@ -6750,6 +6805,12 @@ pub fn spawn<R: Runtime>(
                         );
                         funnel.dump();
                         stats.dump(funnel.motor_kept, funnel.motor_slip);
+                        if !awaiting_onboarding {
+                            dump_insights(&earn_insights(&stats, &mut seen, now_ms()));
+                            if let Some(path) = seen_path.as_deref() {
+                                insights_seen::save(&mut seen, path);
+                            }
+                        }
                         rhythm_store::dump(&rhythm);
                         if awaiting_onboarding {
                             tracing::info!("SETUP_PENDING keys_ignored={setup_dropped}");
@@ -7009,6 +7070,9 @@ pub fn spawn<R: Runtime>(
         note_totals(&tally, &mut stats, &mut stats_device);
         if let Some(path) = stats_path.as_deref() {
             stats_ledger::save(&mut stats, path);
+        }
+        if let Some(path) = seen_path.as_deref() {
+            insights_seen::save(&mut seen, path);
         }
         // Component 5c: graceful-shutdown save. The 100-observation cadence
         // can leave a tail of recent observations uncommitted; flush them so
@@ -7584,6 +7648,37 @@ mod tests {
         assert_eq!(old.row("2027-01-10", "abcdef0123456789").unwrap().totals, Some(day_totals(900, 2, 25)));
         assert_eq!(old.row("2027-01-10", "ffff0000ffff0000").unwrap().totals, None, "another device's day");
         assert!(old.row("2027-01-11", "abcdef0123456789").is_none(), "backfill creates no row");
+    }
+
+    #[test]
+    fn insights_are_earned_from_the_ledger_and_nothing_is_earned_while_silent() {
+        let now = 1_800_000_000_000u64;
+        let mut stats = StatsLedger::default();
+        let mut seen = SeenFile::default();
+        let e = earn_insights(&stats, &mut seen, now);
+        assert!(e.reconciles() && e.insights.is_empty() && seen.earned.is_empty());
+        stats.set_totals(&local_date(now - 86_400_000), "abcdef0123456789", day_totals(4_000, 5, 115));
+        let e = earn_insights(&stats, &mut seen, now);
+        use insights::RuleId::{FirstRead, Split};
+        assert_eq!(e.rules(), vec![FirstRead, Split]);
+        assert_eq!(seen.unseen(&e.rules()), vec![FirstRead, Split]);
+        // A month on, the day has left the window: gone quietly, nothing new.
+        let later = earn_insights(&stats, &mut seen, now + 40 * 86_400_000);
+        assert!(later.insights.is_empty());
+        assert!(seen.unseen(&later.rules()).is_empty());
+    }
+
+    #[test]
+    fn insights_are_wired_into_the_engine() {
+        let src = include_str!("engine.rs");
+        let live = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        // 60 s cadence (never before onboarding), mark-seen, import.
+        assert!(live.contains("if !awaiting_onboarding {\n                            dump_insights(&earn_insights(&stats, &mut seen, now_ms()));"));
+        assert!(live.contains("seen.mark_seen(&speaking, now);"));
+        // Saved on the cadence, flush, quit, import and mark-seen.
+        assert_eq!(live.matches("insights_seen::save(&mut seen, path)").count(), 5);
+        assert!(live.contains("seen = SeenFile::default();"), "Delete everything forgets it");
+        assert!(live.contains(".map(insights_seen::load)\n                                        .unwrap_or_default();"), "restore reloads it");
     }
 
     #[test]
