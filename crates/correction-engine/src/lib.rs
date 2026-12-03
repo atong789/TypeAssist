@@ -33,6 +33,7 @@ pub mod resolver;
 pub mod score;
 pub mod slip_class;
 pub mod space_drift;
+pub mod stats_ledger;
 pub mod spelling_variant;
 pub mod tokenizer;
 pub mod trigram;

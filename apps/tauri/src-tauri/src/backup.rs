@@ -35,7 +35,7 @@ use std::path::Path;
 
 /// The current backup ENVELOPE schema version. Distinct from each embedded
 /// store's own internal `version` field — both are honored on restore.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 /// Identity guard so we never try to restore an unrelated JSON file.
 pub const BACKUP_FORMAT: &str = "tencalmdigits-backup";
@@ -113,6 +113,10 @@ pub struct BackupData {
     /// presses. Absent in older bundles.
     #[serde(default)]
     pub accept_taps: Option<Value>,
+    /// The stats ledger (`stats_ledger.json`): per-key daily counts, numbers
+    /// only. Absent in older bundles (it restores as empty).
+    #[serde(default)]
+    pub stats_ledger: Option<Value>,
 }
 
 /// A small read-only summary for the restore confirm dialog — lets the UI show
@@ -192,6 +196,7 @@ pub fn build_bundle(data_dir: &Path, app_version: &str, created_ms: u64) -> Resu
             vocab_history: read_json(&data_dir.join(crate::data_upgrade::VOCAB_HISTORY_FILE)),
             typing_rhythm: read_json(&data_dir.join(crate::rhythm_store::RHYTHM_FILE)),
             accept_taps: read_json(&data_dir.join(crate::accept_taps::TAPS_FILE)),
+            stats_ledger: read_json(&data_dir.join(correction_engine::stats_ledger::STATS_FILE)),
         },
     };
     let mut bytes =
@@ -306,6 +311,7 @@ fn clear_learned(data_dir: &Path) -> io::Result<()> {
     remove_if_present(&data_dir.join(crate::data_upgrade::VOCAB_HISTORY_FILE))?;
     remove_if_present(&data_dir.join(crate::rhythm_store::RHYTHM_FILE))?;
     remove_if_present(&data_dir.join(crate::accept_taps::TAPS_FILE))?;
+    remove_if_present(&data_dir.join(correction_engine::stats_ledger::STATS_FILE))?;
     remove_dir_if_present(&data_dir.join(SNAPSHOTS_DIR))?;
     remove_dir_if_present(&data_dir.join(WORD_FREQ_SNAPSHOTS_DIR))?;
     Ok(())
@@ -347,6 +353,9 @@ pub fn apply_bundle(bundle: &BackupBundle, data_dir: &Path) -> Result<(), String
     }
     if let Some(v) = &bundle.data.typing_rhythm {
         write_value(&data_dir.join(crate::rhythm_store::RHYTHM_FILE), v)?;
+    }
+    if let Some(v) = &bundle.data.stats_ledger {
+        write_value(&data_dir.join(correction_engine::stats_ledger::STATS_FILE), v)?;
     }
     if let Some(v) = &bundle.data.motor_map {
         write_value(&data_dir.join(MOTOR_MAP_FILE), v)?;
@@ -458,7 +467,7 @@ mod tests {
         std::fs::write(src.join(DIARY_FILE), format!("{}\n", row)).unwrap();
         let bytes = build_bundle(&src, "t", 1).unwrap();
         let bundle = parse_bundle(&bytes).unwrap();
-        assert_eq!(bundle.schema_version, 2);
+        assert_eq!(bundle.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(
             bundle.data.resolution_diary.as_ref().map(|v| v.len()),
             Some(1)
@@ -601,6 +610,42 @@ mod tests {
         let b2 = parse_bundle(&serde_json::to_vec(&none).unwrap()).unwrap();
         apply_bundle(&b2, &dst).unwrap();
         assert!(!dst.join(correction_engine::SPACE_DRIFT_FILE).exists(), "restore replaces — no stale record");
+    }
+
+    #[test]
+    fn the_stats_ledger_rides_the_backup_and_is_deleted_with_the_rest() {
+        use correction_engine::stats_ledger::STATS_FILE;
+        let ledger = json!({
+            "stats_version": 1,
+            "rows": [{"date": "2026-12-01", "device": "abcd1234",
+                      "keys": {"i": {"correct": 40, "miss": {"o": 3}}}}]
+        });
+        let src = temp_dir("stats-src");
+        write(&src, MOTOR_MAP_FILE, &motor_json());
+        write(&src, STATS_FILE, &ledger);
+        let bundle = parse_bundle(&build_bundle(&src, "t", 1).unwrap()).unwrap();
+        assert_eq!(bundle.schema_version, 3, "the ledger is why the envelope moved to 3");
+        assert_eq!(bundle.data.stats_ledger.as_ref(), Some(&ledger), "backup must carry the ledger");
+
+        // Restore writes it back verbatim and replaces (never merges) what was there.
+        let dst = temp_dir("stats-dst");
+        write(&dst, STATS_FILE, &json!({"stats_version": 1, "rows": [
+            {"date": "2020-01-01", "device": "stale", "keys": {}}]}));
+        apply_bundle(&bundle, &dst).unwrap();
+        let back: Value = serde_json::from_slice(&std::fs::read(dst.join(STATS_FILE)).unwrap()).unwrap();
+        assert_eq!(back, ledger);
+
+        // An older bundle (no ledger) restores with no ledger: a true replace.
+        let old = json!({"format": BACKUP_FORMAT, "schema_version": 2, "data": {"motor_map": motor_json()}});
+        let b2 = parse_bundle(&serde_json::to_vec(&old).unwrap()).unwrap();
+        validate_core(&b2).unwrap();
+        apply_bundle(&b2, &dst).unwrap();
+        assert!(!dst.join(STATS_FILE).exists(), "no stale ledger after a restore without one");
+
+        // Delete everything removes it (the manifest drives that).
+        write(&dst, STATS_FILE, &ledger);
+        delete_all_data(&dst).unwrap();
+        assert!(!dst.join(STATS_FILE).exists(), "delete-all must remove it");
     }
 
     #[test]

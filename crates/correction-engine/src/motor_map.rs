@@ -295,6 +295,27 @@ pub struct KeyStat {
     pub slip_rate: f32,
 }
 
+/// One write to the map, as it happened: the stats ledger's input. The map
+/// records every change through exactly three small writers, and each one pushes
+/// its own `Bump` (when the tap is on), so a ledger fed from here cannot disagree
+/// with the map. Keys and counts only — never a word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bump {
+    /// When it happened (ms since epoch) — the ledger files it under that local day.
+    pub at: Timestamp,
+    pub kind: BumpKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BumpKind {
+    /// The intended key came out right.
+    Correct(char),
+    /// The intended key came out as another key.
+    Miss { intended: char, typed: char },
+    /// The shape of a slip on the intended key.
+    Edit(char, MotorEdit),
+}
+
 /// The motor map. Owned by the engine; serialized to JSON for persistence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MotorMap {
@@ -313,6 +334,10 @@ pub struct MotorMap {
     /// [`Self::persist_due`]; not persisted (a freshly loaded map is "clean").
     #[serde(skip)]
     obs_since_persist: u64,
+    /// Writes since the last [`Self::drain_tap`]. `None` = the tap is off (the
+    /// default, so tests and other callers pay nothing). Never persisted.
+    #[serde(skip)]
+    tap: Option<Vec<Bump>>,
 }
 
 impl Default for MotorMap {
@@ -323,6 +348,7 @@ impl Default for MotorMap {
             last_now: 0,
             total_observations: 0,
             obs_since_persist: 0,
+            tap: None,
         }
     }
 }
@@ -330,6 +356,24 @@ impl Default for MotorMap {
 impl MotorMap {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Start recording every write (see [`Bump`]). The host drains it.
+    pub fn enable_tap(&mut self) {
+        if self.tap.is_none() {
+            self.tap = Some(Vec::new());
+        }
+    }
+
+    /// Take the writes made since the last call, oldest first.
+    pub fn drain_tap(&mut self) -> Vec<Bump> {
+        self.tap.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    fn tapped(&mut self, at: Timestamp, kind: BumpKind) {
+        if let Some(t) = self.tap.as_mut() {
+            t.push(Bump { at, kind });
+        }
     }
 
     /// Number of intended keys with at least one observation.
@@ -593,6 +637,7 @@ impl MotorMap {
             .or_insert_with(|| SlipDistribution::new(now));
         dist.decay_in_place(now);
         dist.correct_count += 1.0;
+        self.tapped(now, BumpKind::Correct(c));
     }
 
     /// Tally one native edit-type observation on `key`'s distribution (Phase 2
@@ -612,6 +657,7 @@ impl MotorMap {
             MotorEdit::DroppedLetter => dist.by_edit.dropped_letter += 1.0,
             MotorEdit::ExtraLetter => dist.by_edit.extra_letter += 1.0,
         }
+        self.tapped(now, BumpKind::Edit(key, edit));
     }
 
     fn bump_incorrect(&mut self, intended: char, typed: char, now: Timestamp) {
@@ -621,6 +667,7 @@ impl MotorMap {
             .or_insert_with(|| SlipDistribution::new(now));
         dist.decay_in_place(now);
         *dist.incorrect.entry(typed).or_insert(0.0) += 1.0;
+        self.tapped(now, BumpKind::Miss { intended, typed });
     }
 
     /// Given a character the user *typed*, what they probably *intended* —
