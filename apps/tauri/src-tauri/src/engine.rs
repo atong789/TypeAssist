@@ -48,6 +48,7 @@ use behavioural_model::{BehaviouralModel, InputEvent, OutboundCommand};
 
 use crate::accept_taps::{self, Close, TapLedger, Verdict, TAPS_FILE};
 use crate::rhythm_store::{self, RHYTHM_FILE};
+use correction_engine::stats_ledger::{self, StatsLedger};
 use correction_engine::{
     classify_slip, decide, has_motor_evidence, is_blocked_word, measure_token_motor, normalize_word,
     ranked_known_candidates, score_candidates, should_log, target_is_recordable, AnchorState, AnchorTracker,
@@ -2970,6 +2971,27 @@ fn flush_word_freq(
 /// **replace, never merge**). The decay timestamps came over verbatim, so decay
 /// continues the backup's curve rather than resetting to now. Runs only on the
 /// engine task (the sole writer), so no flush interleaves.
+/// Move the motor map's new writes into the stats ledger, each under the local
+/// day it happened and this install's id. The map pushes every write itself, so
+/// this is the only place the ledger is fed (see `stats_ledger`). Never drops a
+/// write: with no id to file under, they wait in the map's tap for the next call.
+fn drain_stats(motor_map: &mut MotorMap, stats: &mut StatsLedger, device: &mut Option<String>) {
+    if device.is_none() {
+        *device = match typeassist_dir() {
+            // No data directory at all (HOME unset): nothing is saved either, so
+            // an in-memory label keeps the run's counts reconcilable.
+            None => Some("unsaved".to_string()),
+            Some(dir) => crate::resolution_diary::device_id_for_stats(&dir, now_ms()),
+        };
+    }
+    let Some(dev) = device.as_deref() else {
+        return;
+    };
+    for b in motor_map.drain_tap() {
+        stats.record(&local_date(b.at), dev, b.kind);
+    }
+}
+
 fn restore_from_backup(
     path: &str,
     motor_map: &mut MotorMap,
@@ -2986,6 +3008,7 @@ fn restore_from_backup(
         Some(p) if p.exists() => MotorMap::load_from(p).unwrap_or_else(|_| MotorMap::new()),
         _ => MotorMap::new(),
     };
+    motor_map.enable_tap();
     *word_freq = match word_freq_path().as_deref() {
         Some(p) if p.exists() => WordFreq::load_from(p).unwrap_or_else(|_| WordFreq::new()),
         _ => WordFreq::new(),
@@ -3016,6 +3039,7 @@ fn delete_all_local_data(
     crate::data_upgrade::stamp(&data_dir, now_ms())?;
     crate::debug_logging::refresh(&data_dir);
     *motor_map = MotorMap::new();
+    motor_map.enable_tap();
     *word_freq = WordFreq::new();
     *word_patterns = WordPatternStore::new();
     Ok(())
@@ -3913,6 +3937,17 @@ pub fn spawn<R: Runtime>(
             },
             _ => MotorMap::new(),
         };
+        // Stats ledger: the durable per-key daily record, fed only from the
+        // map's own writes (so the two cannot disagree). Its own file, the same
+        // 30 s cadence as the other learning stores.
+        motor_map.enable_tap();
+        let stats_path = typeassist_dir().map(|d| d.join(stats_ledger::STATS_FILE));
+        let mut stats = stats_path
+            .as_deref()
+            .map(stats_ledger::load)
+            .unwrap_or_default();
+        let mut stats_device: Option<String> = None;
+        let mut last_stats_save_ms: u64 = 0;
         // C5e local vocabulary tally — counts is_known words the user types
         // correctly and leaves in place, for a FUTURE personal-frequency
         // candidate-ranking experiment (observe-only; nothing reads it back
@@ -5121,7 +5156,9 @@ pub fn spawn<R: Runtime>(
                                         learned_lexicon_path.as_deref(),
                                         &mut lex_last_persisted,
                                     );
+                                    drain_stats(&mut motor_map, &mut stats, &mut stats_device);
                                     funnel.dump();
+                                    stats.dump(funnel.motor_kept, funnel.motor_slip);
                                     rhythm_store::dump(&rhythm);
                                     bubbles.diary.dump();
                                     bubbles.drift.dump(pending_suggestion.is_some());
@@ -5129,12 +5166,15 @@ pub fn spawn<R: Runtime>(
                                     accept_ledger.dump(in_flight.is_some());
                                     dump_classifications(&word_patterns, &motor_map);
                                     funnel.reset(now_ms());
+                                    stats.reset_counts();
                                     rhythm.counts = Default::default();
                                     bubbles.taps.reset_counts();
                                     continue;
                                 }
                                 if matches!(single_char, Some('r') | Some('R')) {
+                                    drain_stats(&mut motor_map, &mut stats, &mut stats_device);
                                     funnel.reset(now_ms());
+                                    stats.reset_counts();
                                     rhythm.counts = Default::default();
                                     bubbles.taps.reset_counts();
                                     continue;
@@ -5924,6 +5964,10 @@ pub fn spawn<R: Runtime>(
                             if let Some(path) = taps_path.as_deref() {
                                 bubbles.taps.save(path);
                             }
+                            drain_stats(&mut motor_map, &mut stats, &mut stats_device);
+                            if let Some(path) = stats_path.as_deref() {
+                                stats_ledger::save(&mut stats, path);
+                            }
                             tick_progress(&mut tally, progress_path.as_deref(), now, &mut 0);
                             tracing::info!("FLUSHED");
                             let _ = done.send(());
@@ -6256,6 +6300,14 @@ pub fn spawn<R: Runtime>(
                                     if let Some(path) = taps_path.as_deref() {
                                         bubbles.taps = TapLedger::load(path);
                                     }
+                                    // The per-key daily record follows the backup too. The
+                                    // run's counts carry over so the reconciliation holds.
+                                    let run_counts = stats.counts;
+                                    stats = stats_path
+                                        .as_deref()
+                                        .map(stats_ledger::load)
+                                        .unwrap_or_default();
+                                    stats.counts = run_counts;
                                     // Timing and its baseline follow the backup.
                                     rhythm = rhythm_path
                                         .as_deref()
@@ -6316,6 +6368,8 @@ pub fn spawn<R: Runtime>(
                                     // save writes it back.
                                     model = BehaviouralModel::new();
                                     rhythm = Rhythm::default();
+                                    stats = StatsLedger::default();
+                                    stats_device = None;
                                     guess_ledger = GuessLedger::new();
                                     tally = DailyTally::new(local_ymd_from_epoch_ms(now_ms()));
                                     tokenizer.reset_line();
@@ -6548,6 +6602,18 @@ pub fn spawn<R: Runtime>(
                         }
                     }
 
+                    // Stats ledger: file the map's new writes every tick (so a
+                    // reconciliation never sees a stale ledger), write on the
+                    // learning cadence.
+                    drain_stats(&mut motor_map, &mut stats, &mut stats_device);
+                    if let Some(path) = stats_path.as_deref() {
+                        if now_ms().saturating_sub(last_stats_save_ms) >= LEARNING_FLUSH_INTERVAL_MS
+                            && stats_ledger::save(&mut stats, path)
+                        {
+                            last_stats_save_ms = now_ms();
+                        }
+                    }
+
                     // Progress Statistics: persist today's tally on the same
                     // cadence and roll it at the calendar-day boundary. Watchdog
                     // runs every 1s, so even an idle day rolls over promptly.
@@ -6571,6 +6637,7 @@ pub fn spawn<R: Runtime>(
                             &mut lex_last_persisted,
                         );
                         funnel.dump();
+                        stats.dump(funnel.motor_kept, funnel.motor_slip);
                         rhythm_store::dump(&rhythm);
                         if awaiting_onboarding {
                             tracing::info!("SETUP_PENDING keys_ignored={setup_dropped}");
@@ -6825,6 +6892,10 @@ pub fn spawn<R: Runtime>(
         }
         if let Some(path) = taps_path.as_deref() {
             bubbles.taps.save(path);
+        }
+        drain_stats(&mut motor_map, &mut stats, &mut stats_device);
+        if let Some(path) = stats_path.as_deref() {
+            stats_ledger::save(&mut stats, path);
         }
         // Component 5c: graceful-shutdown save. The 100-observation cadence
         // can leave a tail of recent observations uncommitted; flush them so
@@ -7316,6 +7387,56 @@ mod tests {
         assert!(ok < emit && emit < arm && arm < armed);
         // Every accept request says whether it is a span, so the adapter can refuse one.
         assert!(live.contains("span_edit: ps.span_edit.is_some(),"));
+    }
+
+    #[test]
+    fn the_stats_ledger_is_fed_from_the_map_and_files_each_write_under_its_local_day() {
+        // The real drain path: a word kept, a slip, then a word kept two days later.
+        let mut map = MotorMap::new();
+        map.enable_tap();
+        let mut stats = StatsLedger::default();
+        let mut device = Some("devdevdev".to_string());
+        let day1 = 1_800_000_000_000u64;
+        let day3 = day1 + 2 * 86_400_000;
+        let kept = map.observe_outcome(Outcome::Kept, "word", None, day1);
+        let slip = map.observe_outcome(Outcome::CorrectedToOther, "wprd", Some("word"), day1);
+        let later = map.observe_outcome(Outcome::Kept, "word", None, day3);
+        drain_stats(&mut map, &mut stats, &mut device);
+        // Same quantities the capture funnel adds up (`motor_kept` / `motor_slip`).
+        let kept_total = u64::from(kept.correct + slip.correct + later.correct);
+        let slip_total = u64::from(kept.slips + slip.slips + later.slips);
+        assert!(stats.reconciles(kept_total, slip_total), "ledger {:?} vs funnel {kept_total}/{slip_total}", stats.counts);
+        let dates: Vec<_> = stats.file.rows.iter().map(|r| r.date.clone()).collect();
+        assert_eq!(dates.len(), 2, "two days, two rows: {dates:?}");
+        assert!(dates[0] < dates[1]);
+        assert!(stats.file.rows.iter().all(|r| r.device == "devdevdev"));
+        // wprd -> word: the intended `o` landed on `p`, on day one only.
+        assert_eq!(stats.file.rows[0].keys["o"].miss["p"], 1);
+        assert!(stats.file.rows[1].keys["o"].miss.is_empty());
+        // Nothing left behind to be drained twice.
+        drain_stats(&mut map, &mut stats, &mut device);
+        assert!(stats.reconciles(kept_total, slip_total));
+    }
+
+    #[test]
+    fn the_stats_ledger_is_wired_everywhere_the_map_is() {
+        // Source-level lock: the live loop is not unit-drivable. The map's tap must be
+        // armed at every place a map is created, the ledger drained before each
+        // reconciliation, saved on the cadence / flush / quit, and reset with the run
+        // and with Delete everything.
+        let src = include_str!("engine.rs");
+        let live = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        // initial load, restore, delete-everything: three arming sites.
+        assert_eq!(live.matches("motor_map.enable_tap();").count(), 3, "tap armed at every map creation");
+        // watchdog tick, 60 s dump path is fed by the tick, F chord, R chord, Flush, quit.
+        assert!(live.matches("drain_stats(&mut motor_map, &mut stats, &mut stats_device);").count() >= 5);
+        // Both dumps reconcile against the funnel.
+        assert_eq!(live.matches("stats.dump(funnel.motor_kept, funnel.motor_slip);").count(), 2);
+        // The ledger's run counts reset exactly where the funnel's do.
+        assert!(live.matches("funnel.reset(now_ms());\n                                    stats.reset_counts();").count() >= 1);
+        assert!(live.contains("stats = StatsLedger::default();"), "Delete everything clears the ledger in memory");
+        // Saved on the cadence, on Flush and on quit.
+        assert!(live.matches("stats_ledger::save(&mut stats, path)").count() >= 3);
     }
 
     #[test]
