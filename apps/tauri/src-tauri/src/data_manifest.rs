@@ -42,6 +42,7 @@ pub const GROUPS: &[Group] = &[
             Name("snapshots"),
             Name("typing_rhythm.json"),
             Name("stats_ledger.json"),
+            Name("insights_seen.json"),
             Name("pre-import"),
         ],
     },

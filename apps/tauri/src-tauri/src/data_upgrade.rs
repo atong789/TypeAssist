@@ -36,6 +36,10 @@ const STORES: &[(&str, u64)] = &[
     ("guess_accuracy.json", correction_engine::guess_ledger::GUESS_LEDGER_VERSION as u64),
     (VOCAB_HISTORY_FILE, 1),
     (
+        correction_engine::insights_seen::SEEN_FILE,
+        correction_engine::insights_seen::SEEN_VERSION as u64,
+    ),
+    (
         crate::accept_taps::TAPS_FILE,
         crate::accept_taps::TAPS_VERSION as u64,
     ),
