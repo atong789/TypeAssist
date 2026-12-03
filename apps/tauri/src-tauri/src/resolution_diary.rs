@@ -430,6 +430,12 @@ fn random_u64(salt: u64) -> u64 {
 /// The per-install id for the stats ledger: the same random id the diary uses,
 /// created on first need (never before the user has begun typing under the
 /// app). Not hardware-derived and not in the backup.
+pub(crate) fn existing_device_id(dir: &Path) -> Option<String> {
+    let s = std::fs::read_to_string(dir.join(DEVICE_ID_FILE)).ok()?;
+    let s = s.trim();
+    (s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit())).then(|| s.to_string())
+}
+
 pub(crate) fn device_id_for_stats(dir: &Path, now: u64) -> Option<String> {
     load_or_create_device_id(dir, now)
 }

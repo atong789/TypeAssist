@@ -25,6 +25,7 @@ mod progress_reads;
 mod teach;
 mod resolution_diary;
 mod rhythm_store;
+mod stats_import;
 #[cfg(test)]
 mod timing_lock;
 
@@ -722,6 +723,28 @@ async fn create_backup(app: AppHandle, path: String) -> Result<(), String> {
     let bytes = backup::build_bundle(&data_dir, env!("CARGO_PKG_VERSION"), now_ms)?;
     correction_engine::persist::durable_write(std::path::Path::new(&path), &bytes)
         .map_err(|e| format!("could not write backup to {path}: {e}"))
+}
+
+/// Tauri command: merge another device's stats (a ledger or a backup file) into
+/// this one. The engine does the work as sole writer; nothing is replaced. No
+/// screen calls this yet — it is the seam for the later import UI.
+#[tauri::command]
+async fn import_stats(
+    path: String,
+    sender: tauri::State<'_, EngineControlSender>,
+) -> Result<String, String> {
+    let sender = sender.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (done, answered) = std::sync::mpsc::channel();
+        sender
+            .send(EngineControl::ImportStats { path, done })
+            .map_err(|_| "the engine is not running".to_string())?;
+        answered
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .map_err(|_| "the engine did not answer".to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Tauri command: read + validate a backup file WITHOUT touching the live data —
@@ -1527,7 +1550,8 @@ pub fn run() {
             set_resolution_diary,
             record_diary_consent,
             import_resolution_diary,
-            export_resolution_diary
+            export_resolution_diary,
+            import_stats
         ])
         .on_window_event(|window, event| match event {
             // Menu-bar app: a window's close button / Cmd+W must NOT quit the

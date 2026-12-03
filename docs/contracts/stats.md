@@ -22,7 +22,7 @@ motor map can be rebuilt from it; the reverse is not possible.
 
 ```json
 {
-  "stats_version": 1,
+  "stats_version": 2,
   "rows": [
     {
       "date": "2026-12-01",
@@ -30,7 +30,8 @@ motor map can be rebuilt from it; the reverse is not possible.
       "keys": {
         "i": { "correct": 412, "miss": { "o": 9, "u": 2 }, "transposition": 3 },
         "o": { "correct": 380, "miss": { "i": 6 }, "adjacent_substitution": 4 }
-      }
+      },
+      "totals": { "words": 1510, "slips": 44, "coord": 3, "precis": 41 }
     }
   ]
 }
@@ -47,7 +48,17 @@ motor map can be rebuilt from it; the reverse is not possible.
 | `miss` | Times it came out as another key: `miss["o"]` = how often it landed on `o`. Keys are one character. |
 | `adjacent_substitution`, `transposition`, `dropped_letter`, `extra_letter` | How often a slip on this key had that single-motor-edit shape. A description of a slip, not an extra observation. |
 
-Zero fields are omitted. All counts are non-negative integers.
+| `totals` | That device's word totals for the day (added in version 2): `words`, `slips`, `coord`, `precis`, with `coord + precis == slips`. **Absent means not recorded** (a version-1 row), never zero. |
+
+Zero key counters are omitted. All counts are non-negative integers.
+
+**Versions.** 1: `keys` only. 2: adds `totals`. A reader of version 2 loads a
+version-1 file and saves it as 2. This device fills `totals` on its own older rows
+from its own daily history; it never invents them for another device.
+
+`keys` and `totals` are two different measures: `totals` counts every word the day
+recorded, while `keys` holds only what was learned (a word cleared before it was
+judged is counted but teaches nothing). Don't derive one from the other.
 
 ## Numbers only
 
@@ -64,7 +75,7 @@ fails on anything else.
 - **Coordination** = `transposition` (right keys, wrong order); **precision** = the
   other three. This mirrors the app's own coordination / precision split.
 - **Display sums devices.** The rows stay stored per device; anything shown to a
-  person sums every device's rows for the same date. Nothing is ever overwritten.
+  person sums every device's rows (keys and totals) for the same date.
 
 ## What a capture must supply
 
@@ -73,18 +84,70 @@ came out right, or which key it landed on instead, and (for a slip with a clean
 single-motor shape) that shape. Plus the local date and a device id. Everything
 else about how a capture works is its own business.
 
-## Merging (step 2 of the stats work — not built yet)
+## Merging
 
-Two machines' files merge by **union on `(date, device)`**, idempotently: applying
-the same file twice changes nothing, and no merge ever lowers a count. The decayed
-motor map is never merged directly; it is rebuilt from the merged ledger.
+**Union on `(date, device)`; the same row twice takes the larger of each counter**
+(`totals` too, with `slips` kept as `coord + precis`). A day's counts on one device
+only grow, so the larger is the later copy. This makes a merge idempotent
+(`merge(a, a) == a`; applying a file twice equals once) and order-independent, and
+it never lowers a count or double-counts. The one cost: if one device's history
+**forked** (an old backup restored, then more typing), the two branches of a day
+are not added, so the merge reads low.
+
+The whole incoming file is checked before anything is accepted: a newer version, a
+malformed date or device id, a key that isn't one character, or totals that don't
+add up refuse all of it.
+
+**Limit: device ids.** If a whole data folder is copied to a second machine, both
+carry the same id, their days merge as one device and read low. It can't be
+detected from the data. Move data between machines with a backup or ledger file.
+
+## Folding into the motor map
+
+The decayed map is **never merged and never replaced** — it holds history from
+before the ledger. An import adds only the **other** devices' counts that are new:
+beyond what the map records it already folded (`folded` in `motor_map.json`, saved
+in the same atomic write as the counts) and beyond what the local ledger already
+had for that row (rows that arrived with a restore came with their map). This
+device's own rows are merged into the ledger but never folded. The map is saved
+before the ledger, so a crash between them cannot double-count.
+
+**Accuracy.** A ledger knows the day, not the hour, so a folded day is aged from
+local noon. Relative error of any decayed counter against a map that saw the
+typing live, by the 30-day half-life:
+
+| Case | Bound (locked in tests) | Worst measured |
+|---|---|---|
+| Replay at the same instant | 0.01 % (rounding) | 0.0000 % |
+| Day only, same time zone (≤ 12 h out) | 1.17 % | 1.162 % |
+| Day only, time zone unknown (≤ 26 h out) | 2.6 % | 2.535 % |
+
+Typing spread through a day measures far lower (under 0.1 % same zone); the worst
+cases are a whole day's typing at one end of it. Measured on synthetic typing.
+
+## Versions older builds can open
+
+| What | Written as | An older build (0.4.2) |
+|---|---|---|
+| Motor map with nothing imported | `version` 2 | uses it normally |
+| Motor map holding `folded` | `version` 3 | freezes it at startup: reads it, never rewrites it (so it also stops saving new learning to it) |
+| Backup whose maps hold `folded` | envelope `schema_version` 4 | refuses to restore it (restoring would let a later save drop the record) |
+| Any other backup | envelope 3 | restores it |
+| Stats ledger | `stats_version` 2 | leaves the file untouched and records no ledger |
 
 ## Where it lives and how it travels
 
 - `~/.typeassist/stats_ledger.json` (honours `TYPEASSIST_DATA_DIR`); the engine is
   the only writer, on the 30 s learning cadence and on quit.
-- It rides in the backup bundle (envelope `schema_version` 3). An older bundle with
-  no ledger restores with none (restore is a true replace).
+- It rides in the backup bundle. An older bundle with no ledger restores with none
+  (restore is a true replace; **import is the merge**: the `import_stats` command
+  takes a ledger file or a backup and reads only its ledger — no screen calls it
+  yet).
+- Before an import changes anything, the map and ledger are copied to
+  `pre-import/<ms>/`. The app never prunes these; Delete everything removes them.
+- Every import logs `IMPORT_DUMP` (rows read = added + raised + unchanged; counts
+  folded = counts the rows called for; a mismatch changes nothing and logs
+  `IMPORT_INTEGRITY_BROKEN`).
 - It is in the data manifest, so **Delete everything** and the Privacy page cover it.
 - It is reconciled against the capture funnel (`LEDGER_DUMP`; a gap logs
   `LEDGER_INTEGRITY_BROKEN`): this run's ledger `correct` / `miss` must equal the

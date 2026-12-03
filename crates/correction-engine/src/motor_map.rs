@@ -67,7 +67,7 @@
 //! to inform the eventual manual flip — "does the map look sensible yet?" —
 //! it does not gate anything on its own.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -75,6 +75,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::slip_class::{single_motor_edit, MotorEdit};
+use crate::stats_ledger::{single_char, FoldCounts, KeyDay};
 use crate::Outcome;
 
 /// Wall-clock timestamp, milliseconds since the UNIX epoch. Matches the
@@ -90,7 +91,13 @@ pub type Timestamp = u64;
 /// keystroke); the bump is a permanent marker in the file of *where edit-type
 /// recording began*. [`MotorMap::load_from`] stamps the current version on load,
 /// so an upgraded map carries v2 forward on its next save.
-pub const MOTOR_MAP_VERSION: u32 = 2;
+pub const MOTOR_MAP_VERSION: u32 = 3;
+
+/// What a map with no imported counts is written as. Only a map that holds a
+/// [`FoldedRow`] is written as [`MOTOR_MAP_VERSION`], so an older build (which
+/// would silently drop that record on its next save) leaves exactly those maps
+/// alone, and every other map stays fully usable by it.
+pub const MOTOR_MAP_PLAIN_VERSION: u32 = 2;
 
 /// Decay half-life: 30 days, in milliseconds. A count left untouched for
 /// 30 days is worth half; for 60 days, a quarter.
@@ -295,6 +302,16 @@ pub struct KeyStat {
     pub slip_rate: f32,
 }
 
+/// What this map already holds from another device's day, so importing the same
+/// file again adds nothing. Saved inside the map, in the same atomic write as the
+/// counts it describes: a crash can never leave one without the other.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FoldedRow {
+    pub date: String,
+    pub device: String,
+    pub keys: BTreeMap<String, KeyDay>,
+}
+
 /// One write to the map, as it happened: the stats ledger's input. The map
 /// records every change through exactly three small writers, and each one pushes
 /// its own `Bump` (when the tap is on), so a ledger fed from here cannot disagree
@@ -338,17 +355,22 @@ pub struct MotorMap {
     /// default, so tests and other callers pay nothing). Never persisted.
     #[serde(skip)]
     tap: Option<Vec<Bump>>,
+    /// Counts folded in from other devices (see [`FoldedRow`]), sorted by
+    /// `(date, device)`. Empty unless something has been imported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    folded: Vec<FoldedRow>,
 }
 
 impl Default for MotorMap {
     fn default() -> Self {
         Self {
-            version: MOTOR_MAP_VERSION,
+            version: MOTOR_MAP_PLAIN_VERSION,
             dists: HashMap::new(),
             last_now: 0,
             total_observations: 0,
             obs_since_persist: 0,
             tap: None,
+            folded: Vec::new(),
         }
     }
 }
@@ -363,6 +385,113 @@ impl MotorMap {
         if self.tap.is_none() {
             self.tap = Some(Vec::new());
         }
+    }
+
+    /// Whether any write is waiting in the tap.
+    pub fn tap_pending(&self) -> bool {
+        self.tap.as_ref().is_some_and(|t| !t.is_empty())
+    }
+
+    /// What the map holds from another device's day.
+    pub fn folded_keys(&self, date: &str, device: &str) -> Option<&BTreeMap<String, KeyDay>> {
+        self.folded
+            .iter()
+            .find(|r| r.date == date && r.device == device)
+            .map(|r| &r.keys)
+    }
+
+    /// True once counts from another device have been folded in.
+    pub fn holds_imported_counts(&self) -> bool {
+        !self.folded.is_empty()
+    }
+
+    fn version_to_write(&self) -> u32 {
+        if self.folded.is_empty() {
+            MOTOR_MAP_PLAIN_VERSION
+        } else {
+            MOTOR_MAP_VERSION
+        }
+    }
+
+    /// Fold another device's day into the map: only what is **new** beyond both
+    /// what the map says it already holds (`folded`) and what the local ledger
+    /// already had for that row (`in_ledger` — rows already there came with the
+    /// map, e.g. through a restore). Never replaces anything, never feeds the tap
+    /// (these are not this device's keystrokes). `at` is when that day's typing is
+    /// taken to have happened; it is clamped to `now`. Returns what was added.
+    pub fn fold_row(
+        &mut self,
+        date: &str,
+        device: &str,
+        merged: &BTreeMap<String, KeyDay>,
+        in_ledger: Option<&BTreeMap<String, KeyDay>>,
+        at: Timestamp,
+        now: Timestamp,
+    ) -> FoldCounts {
+        let at = at.min(now);
+        let slot = self
+            .folded
+            .binary_search_by(|r| (r.date.as_str(), r.device.as_str()).cmp(&(date, device)));
+        let held = slot.ok().map(|i| self.folded[i].keys.clone());
+        let mut added = FoldCounts::default();
+        let mut now_held = held.clone().unwrap_or_default();
+        for (key, theirs) in merged {
+            let mut have = held
+                .as_ref()
+                .and_then(|h| h.get(key))
+                .cloned()
+                .unwrap_or_default();
+            if let Some(l) = in_ledger.and_then(|l| l.get(key)) {
+                have.raise(l);
+            }
+            let new = theirs.beyond(&have);
+            if new == KeyDay::default() {
+                continue;
+            }
+            let Some(c) = single_char(key) else { continue };
+            self.add_aged(c, &new, at);
+            added.count(&new);
+            let mut holds = have;
+            holds.raise(theirs);
+            now_held.entry(key.clone()).or_default().raise(&holds);
+        }
+        if added != FoldCounts::default() {
+            let row = FoldedRow {
+                date: date.to_string(),
+                device: device.to_string(),
+                keys: now_held,
+            };
+            match slot {
+                Ok(i) => self.folded[i] = row,
+                Err(i) => self.folded.insert(i, row),
+            }
+            self.version = self.version_to_write();
+            self.obs_since_persist += 1;
+        }
+        added
+    }
+
+    /// Add counts that happened at `at`, aged correctly whichever is newer: the
+    /// key's own clock or `at`. The single place dated (not live) counts enter.
+    pub(crate) fn add_aged(&mut self, key: char, counts: &KeyDay, at: Timestamp) {
+        let dist = self
+            .dists
+            .entry(key)
+            .or_insert_with(|| SlipDistribution::new(at));
+        let reference = dist.last_update.max(at);
+        dist.decay_in_place(reference);
+        let f = 0.5_f32.powf((reference - at) as f32 / HALF_LIFE_MS);
+        dist.correct_count += counts.correct as f32 * f;
+        for (typed, n) in &counts.miss {
+            if let Some(t) = single_char(typed) {
+                *dist.incorrect.entry(t).or_insert(0.0) += *n as f32 * f;
+            }
+        }
+        dist.by_edit.adjacent_substitution += counts.adjacent_substitution as f32 * f;
+        dist.by_edit.transposition += counts.transposition as f32 * f;
+        dist.by_edit.dropped_letter += counts.dropped_letter as f32 * f;
+        dist.by_edit.extra_letter += counts.extra_letter as f32 * f;
+        self.last_now = self.last_now.max(at);
     }
 
     /// Take the writes made since the last call, oldest first.
@@ -919,7 +1048,7 @@ impl MotorMap {
                 // edit-type) loads clean and carries the v2 marker forward on its
                 // next save — the permanent record of where edit-type recording
                 // began for this user's map.
-                map.version = MOTOR_MAP_VERSION;
+                map.version = map.version_to_write();
                 Ok(map)
             }
             Err(e) => {
@@ -1285,8 +1414,8 @@ mod tests {
         // New field defaulted to an empty tally.
         assert!(by_edit(&map, 'a').is_empty(), "missing by_edit defaults to zero");
         // Version stamped forward.
-        assert_eq!(map.version, MOTOR_MAP_VERSION);
-        assert_eq!(MOTOR_MAP_VERSION, 2);
+        assert_eq!(map.version, MOTOR_MAP_PLAIN_VERSION);
+        assert_eq!(MOTOR_MAP_PLAIN_VERSION, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1477,7 +1606,7 @@ mod tests {
         let loaded = MotorMap::load_from(&path).unwrap();
         let _ = fs::remove_file(&path);
 
-        assert_eq!(loaded.version, MOTOR_MAP_VERSION);
+        assert_eq!(loaded.version, MOTOR_MAP_PLAIN_VERSION);
         assert_eq!(loaded.total_observations(), map.total_observations());
         assert_eq!(loaded.confidence('c'), map.confidence('c'));
         assert_eq!(
