@@ -318,7 +318,7 @@ fn t_95(df: usize) -> f64 {
 /// differ more than independent words would, so the spread is measured from the
 /// days themselves (never assumed smaller than independent words) and judged at
 /// 95 % with Student's t.
-fn beyond_daily_noise(a: &[DayTotals], b: &[DayTotals]) -> bool {
+pub fn beyond_daily_noise(a: &[DayTotals], b: &[DayTotals]) -> bool {
     let sum = |days: &[DayTotals]| {
         days.iter().fold((0.0, 0.0), |(w, s), d| (w + d.words as f64, s + d.slips as f64))
     };

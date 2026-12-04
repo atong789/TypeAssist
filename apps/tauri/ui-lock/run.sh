@@ -38,11 +38,16 @@ swiftc -O "$here/driver.swift" -o "$work/driver" || exit 2
 pass() { "$work/driver" "$copy/Contents/MacOS/typeassist-app" "$work" "$1"; }
 say "U I lock starting. Hands off." &
 case $mode in
-    green) pass green; status=$? ;;
+    green)
+        status=0
+        for fixture in green steady; do
+            echo "===== pass: $([ $fixture = green ] && echo 'a clearly better week' || echo 'two alike weeks')"
+            pass $fixture || status=1
+        done ;;
     probe) pass probe; status=$? ;;
     sabotage)
         status=0
-        for broken in words pattern; do
+        for broken in words window claim recent pattern; do
             echo "===== data changed: $broken (must be RED)"
             pass $broken; got=$?
             [ $got = 1 ] || { echo "NOT RED (exit $got): $broken"; status=1; }

@@ -21,6 +21,7 @@ mod os_dictionary;
 #[cfg(test)]
 mod privacy_lock;
 mod consent_lock;
+mod progress_glance;
 mod progress_reads;
 mod teach;
 mod resolution_diary;
@@ -1311,6 +1312,14 @@ struct ProgressFile {
     days: Vec<ProgressDay>,
 }
 
+/// Tauri command: the numbers on the menu-bar Progress glance. Read-only.
+#[tauri::command]
+async fn read_progress_glance(app: AppHandle) -> Result<progress_glance::Glance, String> {
+    flush_for_command(engine_sender(&app)).await;
+    let dir = typeassist_data_dir().ok_or("no data directory (HOME unset)".to_string())?;
+    progress_glance::read(&dir, &engine::local_today())
+}
+
 /// Tauri command: read `~/.typeassist/progress_snapshots.json` straight off
 /// disk for the Statistics tab — the accumulated daily history (oldest→newest),
 /// each day's words/slips/coord/precis. The engine flushes today's row live
@@ -1561,6 +1570,7 @@ pub fn run() {
             log_bubble_timing,
             read_word_patterns,
             read_progress_stats,
+            read_progress_glance,
             read_key_scores,
             create_backup,
             restore_preview,
