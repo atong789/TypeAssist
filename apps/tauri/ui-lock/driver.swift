@@ -141,7 +141,9 @@ func writeFixture(_ dir: URL, broken: String) throws {
     let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.locale = Locale(identifier: "en_US_POSIX")
     func day(_ back: Int) -> String { f.string(from: Calendar.current.date(byAdding: .day, value: -back, to: Date())!) }
     func put(_ name: String, _ o: Any) throws { try JSONSerialization.data(withJSONObject: o).write(to: dir.appendingPathComponent(name)) }
-    try put("data_version.json", ["version": 1, "migrated_ms": ms])
+    // Counted the current way for a month — except in the pass where counting
+    // "changed today", when nothing may be compared.
+    try put("data_version.json", ["version": 1, "migrated_ms": broken == "recent" ? ms : ms - 30 * 86_400_000])
     var dists: [String: Any] = [:]
     for k in "abcdefghijklmnopqrstuvwxyz" {
         dists[String(k)] = ["correct_count": 400.0, "incorrect": [String: Double](), "last_update": ms]
@@ -156,9 +158,18 @@ func writeFixture(_ dir: URL, broken: String) throws {
     func row(_ back: Int, _ words: Int, _ coord: Int, _ precis: Int) -> [String: Any] {
         ["date": day(back), "words": words, "slips": coord + precis, "coord": coord, "precis": precis]
     }
-    // Today: 1,234 words, 7 + 30 slips → 0.6% + 2.4% = 3.0%.
-    try put("progress_snapshots.json", ["version": 1, "days": [row(2, 900, 4, 20), row(1, 800, 3, 25),
-                                                              row(0, broken == "words" ? 1235 : 1234, 7, 30)]])
+    // This week (today and six days back): 6,501 words, 65 letter-order and 330
+    // other slips → 94%, 99.0%, 94.9%; today alone is 1,101 words.
+    var days = [row(0, broken == "words" ? 1102 : 1101, 11, 60)]
+    for back in 1...5 { days.append(row(back, 900, 9, 45)) }
+    // A far worse day just outside both weeks. Moved inside, every number shifts.
+    days.append(broken == "window" ? row(6, 500, 200, 200) : row(6, 900, 9, 45))
+    // The week before: twice the other slips (this week is clearly better), except
+    // in the steady pass, where the two weeks are alike and nothing may be claimed.
+    let alike = broken == "steady" || broken == "claim"
+    for back in 7...13 { days.append(row(back, 900, 9, alike ? 45 : 90)) }
+    days.append(row(14, 500, 200, 200))
+    try put("progress_snapshots.json", ["version": 1, "days": days.reversed() as [[String: Any]]])
 }
 
 // ---- the lock --------------------------------------------------------------
@@ -197,52 +208,96 @@ guard let panel = until(8, { app.window(width: 380...420) }) else {
     check(false, "the dropdown window appears", "windows: \(app.windows.compactMap(frame))"); finish(1)
 }
 check(true, "menu-bar ▸ Progress opens the dropdown")
-let readable = until(10, { screenText(panel).contains("Slip rate") ? true : nil }) != nil
-if mode == "probe" { dump(panel) }
+// Wait for the glance; any panel text at all proves the web view can be read.
+_ = until(10, { screenText(panel).contains("Accuracy") ? true : nil })
+let readable = screenText(panel).contains("Progress |") || screenText(panel).contains("Accuracy")
+if mode == "probe" { wait(1); dump(panel) }
 guard readable else {
     print("tree:"); dump(panel)
     print("UI LOCK: CANNOT DRIVE — the web view's content is not readable through accessibility"); finish(3)
 }
 let size = frame(panel)!.size
 check(size.width == 400 && abs(size.height - 600) <= 1, "dropdown is 400×600", "\(size)")
-func panelSays(_ s: String) -> Bool { until(4, { packed(screenText(panel)).contains(packed(s)) ? true : nil }) != nil }
-check(panelSays("1,234"), "today's word count is read", screenText(panel))
-for v in ["3.0%", "0.6%", "2.4%"] { check(panelSays(v), "today's \(v) is read", screenText(panel)) }
-if let words = find(panel, where: { $0 == "1,234" }), let r = frame(words.element), let w = frame(panel) {
-    check(w.contains(r), "its position is read and inside the window", "\(r) in \(w)")
-} else { check(false, "its position is read and inside the window") }
+func text(_ w: AXUIElement) -> String { packed(screenText(w)) }
+func says(_ s: String) -> Bool { until(4, { text(panel).contains(packed(s)) ? true : nil }) != nil }
+/// The static text that says exactly this, and where it is.
+func place(_ s: String) -> CGRect? { find(panel, role: kAXStaticTextRole, where: { $0 == s }).flatMap { frame($0.element) } }
+let dates = DateFormatter(); dates.dateFormat = "EEEE, d MMMM"
+check(says("Progress") && says(dates.string(from: Date())), "header: Progress and today's date", screenText(panel))
+if mode == "steady" {
+    check(says("Here’s your week") && says("Your last seven days of typing, just as they went."),
+          "two alike weeks: the plain headline", screenText(panel))
+    check(!text(panel).contains(packed("coming back")) && !text(panel).contains("Fewer"),
+          "...and nothing is compared", screenText(panel))
+} else {
+    check(says("Your hands are coming back") && says("Fewer of your words needed a correction than the week before."),
+          "a clearly better week: the headline and its comparison", screenText(panel))
+}
+check(says("Accuracy") && place("94%") != nil, "hero: accuracy 94%", screenText(panel))
+check(says("words with no corrected slip · last 7 days"), "the hero says what it counts")
+check(says("Coordination") && place("99.0%") != nil && says("words with no letter-order slip"), "coordination as accuracy, with what it counts", screenText(panel))
+check(says("Precision") && place("94.9%") != nil && says("words with no wrong, extra or missing letter"), "precision as accuracy, with what it counts", screenText(panel))
+check(says("1,101") && says("words so far today"), "today's words", screenText(panel))
+check(says("See your full progress →") && says("your keys, and the words behind them, in the app."), "the doorway and its line", screenText(panel))
 
-app.key(19, "2")
-check(panelSays("teh") && panelSays("wprd") && !packed(screenText(panel)).contains("1,234"),
-      "key 2 switches to Impact, showing both made-up corrections", screenText(panel))
-app.key(18, "1")
-check(panelSays("1,234"), "key 1 switches back", screenText(panel))
+let gone = ["Statistics", "Impact", "Slip rate", "Words — last 7 days", "per-key", "top 5", "press 1 / 2"]
+let still = gone.filter { text(panel).contains(packed($0)) }
+check(still.isEmpty && !nodes(panel).contains { ["AXTabGroup", "AXRadioButton", "AXCheckBox"].contains($0.role) },
+      "tabs, bars, sparklines, keyboard and top-5 list are gone", "\(still)")
+let early = ["insight", "speed", "words a minute", "WPM"]
+check(early.allSatisfy { !screenText(panel).localizedCaseInsensitiveContains($0) }, "nothing from later sub-builds", screenText(panel))
+
+let window = frame(panel)!
+let outside = nodes(panel).filter { n in !n.texts.isEmpty && (frame(n.element).map { !window.insetBy(dx: -1, dy: -1).contains($0) } ?? false) }
+check(outside.isEmpty, "everything is inside the window — nothing to scroll", "\(outside.map { $0.texts })")
+check(!nodes(panel).contains { $0.role == "AXScrollBar" }, "no scroll bar")
+if let h = place("Accuracy"), let big = place("94%"), let counted = place("words with no corrected slip · last 7 days"),
+   let c = place("Coordination"), let pr = place("Precision"),
+   let t = find(panel, role: kAXStaticTextRole, where: { $0.hasPrefix("1,101") }).flatMap({ frame($0.element) }),
+   let door = find(panel, role: kAXButtonRole, where: { $0.contains("See your full progress") }).flatMap({ frame($0.element) }) {
+    check(h.minY < big.minY && big.minY < c.minY && c.minY < pr.minY && pr.minY < t.minY && t.maxY <= door.minY,
+          "top to bottom: accuracy, coordination, precision, words, doorway")
+    check(c.minY - counted.maxY >= 80, "room is kept under the hero for the insight sentence", "\(c.minY - counted.maxY)")
+    check(big.height >= 60, "the hero number is large", "\(big)")
+    check(window.maxY - door.maxY <= 30 && door.height >= 44, "the doorway sits at the bottom and is a large target", "\(door)")
+} else {
+    let missing = ["Accuracy", "94%", "words with no corrected slip · last 7 days", "Coordination", "Precision"].filter { place($0) == nil }
+    check(false, "the pieces can be located", "not found: \(missing) · static texts: \(nodes(panel).filter { $0.role == kAXStaticTextRole }.map { $0.texts })")
+}
+
 /// What holds keyboard focus, by what it says.
 func focused() -> String {
     guard let f = attr(app.ax, kAXFocusedUIElementAttribute) else { return "" }
     let e = f as! AXUIElement
     return [str(e, kAXRoleAttribute), str(e, kAXTitleAttribute), str(e, kAXDescriptionAttribute)].joined(separator: " ")
 }
-let before = focused()
+func focusIs(_ s: String) -> Bool { until(3, { focused().contains(s) ? true : nil }) != nil }
+func closed() -> Bool { until(4, { app.window(width: 380...420) == nil ? true : nil }) != nil }
+func reopen() -> AXUIElement? { app.menu("Progress") ? until(8, { app.window(width: 380...420) }) : nil }
+check(nodes(panel).filter { $0.role == kAXButtonRole }.count == 2, "two controls: close and the doorway")
+check(focusIs("See your full progress"), "on open, focus is on the doorway", focused())
 app.key(48)
-check(!focused().isEmpty && focused() != before, "Tab moves keyboard focus, and the focused control is read", "\(before) → \(focused())")
+check(focusIs("Close progress"), "Tab moves to close", focused())
+app.key(48)
+check(focusIs("See your full progress"), "Tab again returns: focus stays inside", focused())
 app.key(53)
-check(until(4, { app.window(width: 380...420) == nil ? true : nil }) != nil, "Esc closes the dropdown")
+check(closed(), "Esc closes the dropdown")
+if reopen() != nil {
+    _ = focusIs("See your full progress"); app.key(48)
+    app.key(49, " ")
+    check(closed(), "Space on close closes it")
+} else { check(false, "the dropdown reopens") }
 
 // -- the doorway and the app window ------------------------------------------
-guard app.menu("Progress"), let again = until(8, { app.window(width: 380...420) }) else {
-    check(false, "the dropdown reopens"); finish(1)
-}
-app.key(19, "2")
-guard let door = until(5, { find(again, role: kAXButtonRole, where: { $0.contains("full list in the app") }) }) else {
-    check(false, "the doorway button is found", screenText(again)); finish(1)
-}
-check(app.press(door), "the doorway button can be pressed")
+guard reopen() != nil else { check(false, "the dropdown reopens"); finish(1) }
+_ = focusIs("See your full progress")
+app.key(36, "\r")
 guard let main = until(8, { app.window(width: 760...800) }) else {
-    check(false, "the app window appears", "\(app.windows.compactMap(frame))"); finish(1)
+    check(false, "Return on the doorway opens the app window", "\(app.windows.compactMap(frame))"); finish(1)
 }
 if mode == "probe" { wait(1.5); dump(main) }
-check(true, "the doorway opens the app window")
+check(true, "Return on the doorway opens the app window")
+check(closed(), "...and the dropdown closes")
 // A map key is a toggle to accessibility (AXCheckBox), not a plain button.
 func mapKey(_ letter: String) -> Node? { find(main, role: kAXCheckBoxRole, where: { $0.hasPrefix("\(letter) — ") }) }
 let letters = "qwertyuiopasdfghjklzxcvbnm".map(String.init)

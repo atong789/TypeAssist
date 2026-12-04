@@ -1902,7 +1902,7 @@ fn oldest_tap_day(now: u64) -> String {
 }
 
 /// The local calendar date, `YYYY-MM-DD`.
-fn local_date(ms: u64) -> String {
+pub(crate) fn local_date(ms: u64) -> String {
     let (y, m, d) = local_ymd_from_epoch_ms(ms);
     format!("{y:04}-{m:02}-{d:02}")
 }
