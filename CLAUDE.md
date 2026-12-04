@@ -374,6 +374,8 @@ macOS 13 (Ventura) or later. Windows and Android adapters are future work; the L
 
 Before the first `just dev`, run `npm install` inside `apps/tauri/`.
 
+**UI lock (`apps/tauri/ui-lock/run.sh`).** Drives the real Progress screens (menu-bar dropdown and app window) through macOS accessibility: reads text and positions, presses controls and keys. It runs a **throwaway copy** of the built app on made-up data, with its own bundle id and a stand-in helper that captures nothing, so an installed Jordan may keep running and `~/.typeassist` is never opened; windows appear on screen, hands off. No screen recording. Must be GREEN and `--sabotage` RED (`--probe` prints what the screens expose). It reads text, roles, frames and focus — **not colour, not pictures** (the menu-bar icon's image can't be read), so look and feel stay a human check. It tests the built `.app`: rebuild before trusting it.
+
 ## Accessibility permission (macOS)
 
 The Swift sidecar needs Accessibility permission (System Settings → Privacy & Security → Accessibility). On launch, if the permission is missing, it emits `{"type":"permission_required"}` on stdout rather than crashing. The UI surfaces this gracefully. See `adapters/macos/README.md`.
