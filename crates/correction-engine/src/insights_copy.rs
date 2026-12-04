@@ -1,5 +1,7 @@
 //! Every sentence an insight can say, and nothing else. Facts only, in the app's
-//! own words, each saying exactly what was counted. A test scans every string
+//! own words, each saying exactly what was counted. **Each insight stands
+//! alone**: they are shown one at a time, so none may refer to another ("those",
+//! "that") and each says its own period. A test scans every string
 //! literal in this file, and every rendered branch, for words that judge,
 //! advise, promise or point at a body part.
 
@@ -65,9 +67,9 @@ pub fn sentence(insight: &Insight) -> String {
         ),
         Insight::Split { mostly, precision, coordination } => {
             let lead = match mostly {
-                Mostly::Precision => "Most of those slips were precision",
-                Mostly::Coordination => "Most of those slips were coordination",
-                Mostly::Neither => "Those slips were a mix, with neither kind at 60%",
+                Mostly::Precision => "Of the slips you corrected in the last 28 complete days, most were precision",
+                Mostly::Coordination => "Of the slips you corrected in the last 28 complete days, most were coordination",
+                Mostly::Neither => "The slips you corrected in the last 28 complete days were a mix, with neither kind at 60%",
             };
             format!(
                 "{lead}: {} precision (a wrong, extra or missing letter) and {} coordination (two neighbouring letters swapped).",

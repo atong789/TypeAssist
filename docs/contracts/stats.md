@@ -161,6 +161,9 @@ Why z = 3.3: with about 26 letters tested at once, it keeps the chance of naming
 average" would name one essentially always). With nothing changing and days that
 wander, `change` spoke in 3.3 % of simulated week pairs.
 
+**Each insight stands alone.** They are shown one at a time, so none may refer
+to another ("those", "that"), and each states its own period (locked).
+
 **Wording.** Every sentence lives in `insights_copy.rs`, states what it counted,
 and never judges, advises, promises or points at a body part (a locked whole-word
 scan covers every template and branch).

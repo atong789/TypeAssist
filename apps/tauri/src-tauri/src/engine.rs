@@ -48,6 +48,7 @@ use behavioural_model::{BehaviouralModel, InputEvent, OutboundCommand};
 
 use crate::accept_taps::{self, Close, TapLedger, Verdict, TAPS_FILE};
 use crate::rhythm_store::{self, RHYTHM_FILE};
+use crate::attention::{self, Board};
 use correction_engine::insights;
 use correction_engine::insights_seen::{self, SeenFile};
 use correction_engine::stats_ledger::{self, DayTotals, StatsLedger};
@@ -337,9 +338,12 @@ pub enum EngineControl {
         path: String,
         done: std::sync::mpsc::Sender<Result<String, String>>,
     },
-    /// The person has just been shown the insights speaking now: mark those (and
-    /// only those) seen on this machine.
-    MarkInsightsSeen { done: std::sync::mpsc::Sender<()> },
+    /// These insights have just been shown to the person: mark those (and only
+    /// those) seen on this machine.
+    MarkInsightsSeen {
+        rules: Vec<insights::RuleId>,
+        done: std::sync::mpsc::Sender<()>,
+    },
     /// Suppress / resume LEXICON credit. While paused, every
     /// `note_record` call is a no-op (see
     /// [`correction_engine::LexiconProposer::set_credit_paused`]) —
@@ -2281,25 +2285,39 @@ fn capture_off_icon() -> tauri::image::Image<'static> {
     tauri::image::Image::new_owned(rgba, w, h)
 }
 
-/// Set the menu-bar icon from the single capture-health signal, only touching
-/// the OS when the rendered state changes (tracked via `last`). TWO states by
-/// design: **On** (`tray-icon.png`, the plain hand) and **Off** (the same hand
-/// + diagonal slash, [`capture_off_icon`]) when capture is stopped. Both are
-/// **template** images (monochrome, OS-recoloured) so the signal is shape,
-/// never colour.
-fn apply_tray_icon<R: Runtime>(app: &AppHandle<R>, not_active: bool, last: &mut Option<bool>) {
-    if *last == Some(not_active) {
+fn tray_image(not_active: bool, dot: bool) -> tauri::image::Image<'static> {
+    let base = if not_active {
+        capture_off_icon()
+    } else {
+        tauri::include_image!("icons/tray-icon.png")
+    };
+    if dot {
+        crate::attention::with_dot_space(base)
+    } else {
+        base
+    }
+}
+
+/// Set the menu-bar icon, only touching the OS when what it shows changes
+/// (tracked via `last` = `(not_active, attention board)`). Two glyphs — **On**
+/// (`tray-icon.png`, the plain hand) and **Off** (the same hand + diagonal
+/// slash, [`capture_off_icon`]) when capture is stopped — both **template**
+/// images (monochrome, OS-recoloured), each with or without the blue attention
+/// dot (see [`crate::attention`]).
+fn apply_tray_icon<R: Runtime>(
+    app: &AppHandle<R>,
+    not_active: bool,
+    board: Board,
+    last: &mut Option<(bool, Board)>,
+) {
+    if last.as_ref() == Some(&(not_active, board.clone())) {
         return;
     }
     if let Some(tray) = app.tray_by_id("main-tray") {
-        let icon = if not_active {
-            capture_off_icon()
-        } else {
-            tauri::include_image!("icons/tray-icon.png")
-        };
-        let _ = tray.set_icon(Some(icon));
+        let _ = tray.set_icon(Some(tray_image(not_active, board.any())));
         let _ = tray.set_icon_as_template(true);
-        *last = Some(not_active);
+        attention::show(app, &tray, &board);
+        *last = Some((not_active, board));
     }
 }
 
@@ -3043,6 +3061,20 @@ fn earn_insights(stats: &StatsLedger, seen: &mut SeenFile, now: u64) -> insights
     let e = insights::evaluate(&stats.file, &local_date(now));
     seen.earn(&e.rules(), now);
     e
+}
+
+/// Record that these rules were shown. Only ones speaking now can be marked.
+fn mark_shown(stats: &StatsLedger, seen: &mut SeenFile, shown: &[insights::RuleId], now: u64) {
+    let speaking = earn_insights(stats, seen, now).rules();
+    let shown: Vec<_> = speaking.into_iter().filter(|r| shown.contains(r)).collect();
+    seen.mark_seen(&shown, now);
+}
+
+/// Whether the insight signal is raised (see [`SeenFile::has_fresh`]).
+/// Never before onboarding.
+fn insight_dot(stats: &StatsLedger, seen: &SeenFile, awaiting_onboarding: bool, now: u64) -> bool {
+    !awaiting_onboarding
+        && seen.has_fresh(&insights::evaluate(&stats.file, &local_date(now)).rules())
 }
 
 /// Principle #7: every rule either spoke or was silent for a named reason. Rule
@@ -4365,9 +4397,9 @@ pub fn spawn<R: Runtime>(
         let mut watchdog_ticks: u64 = 0;
 
         // Menu-bar icon state, driven by the single capture-stopped signal.
-        // `last_tray_icon` is the last `not_active` value actually pushed to the
-        // OS (`None` until the first set), so an unchanged state is a no-op.
-        let mut last_tray_icon: Option<bool> = None;
+        // `last_tray_icon` is the last `(not_active, attention board)` actually
+        // pushed to the OS (`None` until the first set): unchanged is a no-op.
+        let mut last_tray_icon: Option<(bool, Board)> = None;
 
         // Debounced menu-bar "capture active?" state (drives EVT_CAPTURE_UI).
         // `non_live_since` = when health last LEFT Live (None while Live), so the
@@ -6123,12 +6155,16 @@ pub fn spawn<R: Runtime>(
                             }
                             let _ = done.send(answer);
                         }
-                        EngineControl::MarkInsightsSeen { done } => {
+                        EngineControl::MarkInsightsSeen { rules, done } => {
                             let now = now_ms();
-                            let speaking = earn_insights(&stats, &mut seen, now).rules();
-                            seen.mark_seen(&speaking, now);
+                            mark_shown(&stats, &mut seen, &rules, now);
                             if let Some(path) = seen_path.as_deref() {
                                 insights_seen::save(&mut seen, path);
+                            }
+                            // The dot goes out now, not on the next tick.
+                            attention::set(&app_handle, attention::INSIGHT, insight_dot(&stats, &seen, awaiting_onboarding, now));
+                            if let Some(not_active) = last_tray_icon.as_ref().map(|l| l.0) {
+                                apply_tray_icon(&app_handle, not_active, attention::board(&app_handle), &mut last_tray_icon);
                             }
                             let _ = done.send(());
                         }
@@ -6937,9 +6973,15 @@ pub fn spawn<R: Runtime>(
                     // settled Stop. NotStarted keeps the neutral hand (no slash
                     // flicker while a normal boot is still reaching its first
                     // heartbeat). No-op when unchanged.
+                    attention::set(
+                        &app_handle,
+                        attention::INSIGHT,
+                        insight_dot(&stats, &seen, awaiting_onboarding, now_ms()),
+                    );
                     apply_tray_icon(
                         &app_handle,
                         matches!(ui_state, CaptureUiState::Stopped),
+                        attention::board(&app_handle),
                         &mut last_tray_icon,
                     );
 
@@ -7741,12 +7783,53 @@ mod tests {
     }
 
     #[test]
+    fn only_what_was_shown_is_marked_and_the_dot_follows() {
+        let now = 1_800_000_000_000u64;
+        let mut stats = StatsLedger::default();
+        let mut seen = SeenFile::default();
+        use insights::RuleId::{FirstRead, Keys, Split};
+        assert!(!insight_dot(&stats, &seen, false, now), "silence has no dot");
+        stats.set_totals(&local_date(now - 86_400_000), "abcdef0123456789", day_totals(4_000, 5, 115));
+        assert!(insight_dot(&stats, &seen, false, now));
+        assert!(!insight_dot(&stats, &seen, true, now), "never before onboarding");
+        earn_insights(&stats, &mut seen, now);
+        mark_shown(&stats, &mut seen, &[FirstRead, Keys], now + 1);
+        assert_eq!(seen.unseen(&[FirstRead, Split]), vec![Split], "only the shown one");
+        assert!(seen.get(Keys).is_none(), "a silent rule can't be marked");
+        assert!(!insight_dot(&stats, &seen, false, now + 2));
+    }
+
+    #[test]
+    fn the_dot_gets_its_space_on_the_hand() {
+        for off in [false, true] {
+            let (plain, dotted) = (tray_image(off, false), tray_image(off, true));
+            assert_eq!((plain.width(), plain.height()), (dotted.width(), dotted.height()));
+            let n = plain.width();
+            let alpha = |i: &tauri::image::Image, x: u32, y: u32| i.rgba()[((y * n + x) * 4 + 3) as usize];
+            for (x, y) in [(n - 7, 6), (n - 4, 8), (n - 10, 4)] {
+                assert_eq!(alpha(&dotted, x, y), 0, "space cleared top-right for the blue dot");
+            }
+            for y in 0..n {
+                for x in 0..n / 2 {
+                    assert_eq!(alpha(&dotted, x, y), alpha(&plain, x, y), "the rest of the hand is untouched");
+                }
+            }
+        }
+        if let Ok(out) = std::env::var("TRAY_PREVIEW") {
+            for (name, off, dot) in [("plain", false, false), ("dot", false, true), ("off-dot", true, true)] {
+                std::fs::write(format!("{out}/{name}.rgba"), tray_image(off, dot).rgba()).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn insights_are_wired_into_the_engine() {
         let src = include_str!("engine.rs");
         let live = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
         // 60 s cadence (never before onboarding), mark-seen, import.
         assert!(live.contains("if !awaiting_onboarding {\n                            dump_insights(&earn_insights(&stats, &mut seen, now_ms()));"));
-        assert!(live.contains("seen.mark_seen(&speaking, now);"));
+        assert!(live.contains("mark_shown(&stats, &mut seen, &rules, now);"));
+        assert!(live.contains("attention::INSIGHT,\n                        insight_dot(&stats, &seen, awaiting_onboarding, now_ms()),"), "the tick drives the dot");
         // Saved on the cadence, flush, quit, import and mark-seen.
         assert_eq!(live.matches("insights_seen::save(&mut seen, path)").count(), 5);
         assert!(live.contains("seen = SeenFile::default();"), "Delete everything forgets it");

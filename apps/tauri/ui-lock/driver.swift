@@ -105,6 +105,19 @@ final class App {
         guard let b = attr(ax, "AXExtrasMenuBar"), let bar = kids(b as! AXUIElement).first else { return "not found" }
         return [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute].map { "\($0)=\"\(str(bar, $0))\"" }.joined(separator: " ")
     }
+    /// What each entry of the menu-bar menu tells accessibility, then close it.
+    func menuEntries() -> [[String]] {
+        guard let b = attr(ax, "AXExtrasMenuBar"), let bar = kids(b as! AXUIElement).first else { return [] }
+        AXUIElementPerformAction(bar, kAXPressAction as CFString)
+        let found = until(4, { () -> [[String]]? in
+            let items = nodes(bar).filter { $0.role == kAXMenuItemRole }.map { n in
+                [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, "AXMenuItemMarkChar"].map { str(n.element, $0) } }
+            return items.isEmpty ? nil : items
+        }) ?? []
+        if let open = kids(bar).first { AXUIElementPerformAction(open, kAXCancelAction as CFString) }
+        wait(0.6)
+        return found
+    }
     func menu(_ item: String) -> Bool {
         guard let bar = until(8, { () -> AXUIElement? in
             guard let b = attr(self.ax, "AXExtrasMenuBar") else { return nil }
@@ -166,10 +179,51 @@ func writeFixture(_ dir: URL, broken: String) throws {
     days.append(broken == "window" ? row(6, 500, 200, 200) : row(6, 900, 9, 45))
     // The week before: twice the other slips (this week is clearly better), except
     // in the steady pass, where the two weeks are alike and nothing may be claimed.
-    let alike = broken == "steady" || broken == "claim"
+    let alike = ["steady", "claim", "noisy"].contains(broken)
     for back in 7...13 { days.append(row(back, 900, 9, alike ? 45 : 90)) }
     days.append(row(14, 500, 200, 200))
     try put("progress_snapshots.json", ["version": 1, "days": days.reversed() as [[String: Any]]])
+
+    // The insight rules read the stats ledger. The silent passes have none.
+    func ledger(_ keys: [String: Any], _ totals: [String: Int]?) throws {
+        var r: [String: Any] = ["date": day(1), "device": "feedfacefeedface", "keys": keys]
+        if let t = totals { r["totals"] = t }
+        try put("stats_ledger.json", ["stats_version": 2, "rows": [r]])
+    }
+    func shownBefore(_ rules: [String]) throws {
+        let then = ms - 3 * 86_400_000
+        try put("insights_seen.json", ["version": 1, "earned": rules.map {
+            ["rule_id": $0, "first_earned_at": then, "seen_at": then] as [String: Any] }])
+    }
+    // The insight passes also have Corrections on, so its checkmark is in the menu.
+    if ["insight", "sentence", "seenfirst", "unshown", "longest"].contains(broken) {
+        try put("allow_list.json", ["version": 1, "correction_enabled": true, "patterns": [String]()])
+    }
+    if ["insight", "sentence", "seenfirst", "unshown", "noisy"].contains(broken) {
+        let extra = broken == "sentence" ? 1 : 0
+        try ledger([:], ["words": 4000, "slips": 120 + extra, "coord": 5, "precis": 115 + extra])
+        // As if both had been marked before ever being on screen, or the second
+        // one marked along with the first.
+        if broken == "seenfirst" { try shownBefore(["first_read", "split"]) }
+        if broken == "unshown" { try shownBefore(["split"]) }
+    }
+    if broken == "longest" {
+        var keys: [String: Any] = [:]
+        for k in "abcdfghjklmnpqrstuvwxyz" { keys[String(k)] = ["correct": 50_000, "miss": ["s": 5]] }
+        keys["i"] = ["correct": 40_000, "miss": ["o": 1_234]]
+        keys["o"] = ["correct": 38_000, "miss": ["i": 1_111]]
+        keys["e"] = ["correct": 52_000, "miss": ["r": 1_000]]
+        try ledger(keys, nil)
+        try shownBefore(["first_read", "split", "pair", "change"])
+    }
+}
+
+/// The insight rules this made-up Mac has shown, from the file itself.
+func shownRules(_ dir: URL) -> Set<String> {
+    guard let d = try? Data(contentsOf: dir.appendingPathComponent("insights_seen.json")),
+          let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+          let e = o["earned"] as? [[String: Any]] else { return [] }
+    return Set(e.filter { $0["seen_at"] != nil }.compactMap { $0["rule_id"] as? String })
 }
 
 // ---- the lock --------------------------------------------------------------
@@ -201,6 +255,139 @@ check(app.logText.contains("LOGIN_ITEM default outcome=Ineligible"), "test copy 
 app.askForAccessibility()
 
 if mode == "probe" { print("menu-bar icon says: \(app.statusItem())") }
+let newInProgress = "something new in Progress"
+func dotLit() -> Bool { app.statusItem().contains(newInProgress) }
+/// What the app reports its menu-bar button holds (its picture can't be read).
+func dotLines() -> [String] { app.logText.components(separatedBy: "\n").filter { $0.contains("TRAY_DOT ") } }
+/// Exactly one dot view, small, in the icon's top-right corner, inside the button.
+func dotInPlace(_ line: String) -> Bool {
+    func rect(_ key: String) -> CGRect? {
+        guard let part = line.components(separatedBy: " ").first(where: { $0.hasPrefix("\(key)=") }) else { return nil }
+        let n = part.dropFirst(key.count + 1).split(separator: ",").compactMap { Double($0) }
+        return n.count == 4 ? CGRect(x: n[0], y: n[1], width: n[2], height: n[3]) : nil
+    }
+    guard line.contains("lit=true"), line.contains("views=1"), let d = rect("dot"), let i = rect("image"), let b = rect("button") else { return false }
+    let top = line.contains("flipped=true") ? abs(d.minY - i.minY) < 0.6 : abs(d.maxY - i.maxY) < 0.6
+    return abs(i.width - 18) < 1 && d.width >= 5 && d.width <= 7 && abs(d.maxX - i.maxX) < 0.6 && top && b.insetBy(dx: -0.5, dy: -0.5).contains(d)
+}
+/// A number the app reports from AppKit's menu layout (-99 = not reported).
+func value(_ line: String, _ key: String) -> Int {
+    line.components(separatedBy: " ").last { $0.hasPrefix("\(key)=") }.flatMap { Int($0.dropFirst(key.count + 1)) } ?? -99
+}
+/// One gutter: every entry's text starts in line, and the status dot, the
+/// Progress dot and the Corrections checkmark claim the same column.
+func gutter(progressLit: Bool, correctionsOn: Bool) -> (Bool, String) {
+    var latest: [String: String] = [:]
+    let lines = app.logText.components(separatedBy: "\n").filter { $0.contains("MENU_ROW ") }
+    for l in lines {
+        if let a = l.range(of: "item=\""), let b = l.range(of: "\" mark=") { latest[String(l[a.upperBound..<b.lowerBound])] = l }
+    }
+    let marked = ["Jordan is active"] + (progressLit ? ["Progress"] : []) + (correctionsOn ? ["Corrections"] : [])
+    let plain = ["Warm-up", "Open TenCalmDigits", "Settings…", "Quit TenCalmDigits"] + (progressLit ? [] : ["Progress"]) + (correctionsOn ? [] : ["Corrections"])
+    let column = Set(marked.map { value(latest[$0] ?? "", "mark") })
+    let ok = !lines.isEmpty && lines.allSatisfy { value($0, "indent") == 0 }
+        && column.count == 1 && column.first! >= 12
+        && plain.allSatisfy { value(latest[$0] ?? "", "mark") == 0 }
+    return (ok, lines.isEmpty ? "no MENU_ROW line" : latest.values.map { String($0.drop { $0 != "M" }) }.sorted().joined(separator: " / "))
+}
+/// The same signal inside the menu: on Progress, and on nothing else.
+func menuDotLines() -> [String] { app.logText.components(separatedBy: "\n").filter { $0.contains("MENU_DOT ") } }
+func menuSays(new: Bool) -> (Bool, String) {
+    let entries = app.menuEntries()
+    let marked = entries.filter { $0.joined(separator: " ").contains("something new") }.map { $0[0] }
+    let progress = entries.first { $0[0] == "Progress" }
+    let spoken = progress.map { $0.joined(separator: " ").contains("something new") } ?? false
+    return (progress != nil && spoken == new && marked == (new ? ["Progress"] : []), "\(entries)")
+}
+/// The "new" chip beside a sentence.
+func marker(_ w: AXUIElement) -> Node? { find(w, role: kAXStaticTextRole, where: { $0.lowercased() == "new" }) }
+
+// -- insights ----------------------------------------------------------------
+let first = "A first read of the last 28 complete days: you corrected a small letter slip in 120 of 4,000 words (3.0%)."
+let second = "Of the slips you corrected in the last 28 complete days, most were precision: 115 precision (a wrong, extra or missing letter) and 5 coordination (two neighbouring letters swapped)."
+let longest = "In the last 28 complete days, these letters came out as another key more often than your letters overall, counted where you corrected it: i (1,234 of 41,234 times), o (1,111 of 39,111 times) and e (1,000 of 53,000 times). Dropped, doubled and swapped letters are not in this count."
+
+func insightLock(_ expected: String) -> Never {
+    let before: Set<String> = mode == "longest" ? ["first_read", "split", "pair", "change"] : []
+    check(until(15, { dotLit() ? true : nil }) != nil, "unseen insight: the menu-bar icon says something new", app.statusItem())
+    check(until(4, { dotLines().last.map(dotInPlace) == true ? true : nil }) != nil, "...and holds one dot in the icon's top-right corner", dotLines().last ?? "no TRAY_DOT line")
+    check(until(4, { menuDotLines().last.map { $0.contains("item=progress lit=true") && value($0, "mark") >= 12 } == true ? true : nil }) != nil,
+          "unseen insight: the menu's Progress entry holds the dot, and AppKit's layout draws it", menuDotLines().last ?? "no MENU_DOT line")
+    let aligned = until(8, { gutter(progressLit: true, correctionsOn: true).0 ? true : nil }) != nil
+    check(aligned, "every menu entry's text is in line; both dots and the checkmark share one gutter", gutter(progressLit: true, correctionsOn: true).1)
+    let ticks = app.menuEntries()
+    check(ticks.contains { $0[0] == "Corrections" && !$0[3].isEmpty } && ticks.filter { $0[0] != "Corrections" }.allSatisfy { $0[3].isEmpty },
+          "only Corrections is announced as ticked — a dot is not a tick", "\(ticks)")
+    let lit = menuSays(new: true)
+    check(lit.0, "...and says so, and no other entry does", lit.1)
+    wait(4)
+    check(shownRules(dataDir) == before, "nothing is marked shown before Progress is opened (looking at the menu isn't)", "\(shownRules(dataDir))")
+    func open() -> AXUIElement {
+        guard app.menu("Progress"), let w = until(8, { app.window(width: 380...420) }) else {
+            check(false, "the dropdown opens"); finish(1)
+        }
+        _ = until(10, { screenText(w).contains("Accuracy") ? true : nil })
+        return w
+    }
+    func shut() { app.key(53); check(until(4, { app.window(width: 380...420) == nil ? true : nil }) != nil, "Esc closes the dropdown") }
+    func says(_ w: AXUIElement, _ s: String) -> Bool { until(4, { packed(screenText(w)).contains(packed(s)) ? true : nil }) != nil }
+    func fits(_ w: AXUIElement, _ sentence: String) {
+        let window = frame(w)!
+        let outside = nodes(w).filter { n in !n.texts.isEmpty && (frame(n.element).map { !window.insetBy(dx: -1, dy: -1).contains($0) } ?? false) }
+        check(outside.isEmpty && !nodes(w).contains { $0.role == "AXScrollBar" }, "everything is inside the window — nothing to scroll", "\(outside.map { $0.texts })")
+        func at(_ s: String) -> CGRect? { find(w, role: kAXStaticTextRole, where: { $0 == s }).flatMap { frame($0.element) } }
+        let pieces = nodes(w).filter { n in n.role == kAXStaticTextRole && n.texts.contains { $0.count > 8 && sentence.contains($0.trimmingCharacters(in: .whitespaces)) } }
+            .compactMap { frame($0.element) }
+        guard let counted = at("words with no corrected slip · last 7 days"), let c = at("Coordination"), let m = marker(w).flatMap({ frame($0.element) }),
+              let door = find(w, role: kAXButtonRole, where: { $0.contains("See your full progress") }).flatMap({ frame($0.element) }),
+              let one = pieces.first else {
+            check(false, "the sentence and its marker can be located", "\(nodes(w).filter { $0.role == kAXStaticTextRole }.map { $0.texts })"); return
+        }
+        let block = pieces.reduce(one) { $0.union($1) }
+        check(block.minY >= counted.maxY && block.maxY <= c.minY, "the sentence sits between the hero and Coordination, overlapping neither", "\(counted) \(block) \(c)")
+        check(m.minY >= counted.maxY && m.maxY <= c.minY && m.midX > window.midX && m.minY - block.minY < 12, "the marker sits beside the sentence's first line", "\(m) \(block)")
+        check(window.maxY - door.maxY >= 0 && door.height >= 44, "the doorway is still whole", "door \(door) window \(window) sentence \(block) hero caption \(counted) coordination \(c)")
+    }
+
+    var w = open()
+    check(says(w, expected), "the exact sentence", screenText(w))
+    check(marker(w) != nil, "...marked new", screenText(w))
+    wait(0.5)
+    fits(w, expected)
+    check(until(4, { dotLit() ? nil : true }) != nil, "opening Progress puts the dot out", app.statusItem())
+    check(until(4, { dotLines().last?.contains("lit=false views=0") == true ? true : nil }) != nil, "...and the dot view is gone", dotLines().last ?? "no TRAY_DOT line")
+    let shown = mode == "longest" ? "keys" : "first_read"
+    check(until(4, { shownRules(dataDir) == before.union([shown]) ? true : nil }) != nil, "only the sentence on screen is marked shown", "\(shownRules(dataDir))")
+    wait(3)
+    check(!dotLit(), "the dot stays out", app.statusItem())
+    check(menuDotLines().last.map { $0.contains("item=progress lit=false") && value($0, "mark") == 0 } == true, "opening Progress cleared the menu's dot too", menuDotLines().last ?? "no MENU_DOT line")
+    shut()
+    if mode == "longest" {
+        w = open()
+        check(says(w, expected) && marker(w) == nil, "reopened: the sentence stays, no longer new", screenText(w))
+    } else {
+        w = open()
+        check(says(w, second) && !packed(screenText(w)).contains(packed(first)), "reopened: the other unseen sentence, one at a time", screenText(w))
+        check(marker(w) != nil, "...marked new", screenText(w))
+        check(until(4, { shownRules(dataDir) == ["first_read", "split"] ? true : nil }) != nil, "now both are marked shown", "\(shownRules(dataDir))")
+        shut()
+        w = open()
+        check(says(w, first), "all shown: a sentence stays", screenText(w))
+        wait(1)
+        check(marker(w) == nil, "...and \"new\" stays gone", screenText(w))
+    }
+    shut()
+    wait(3)
+    check(!dotLit(), "no dot once shown", app.statusItem())
+    check(menuDotLines().last.map { $0.contains("item=progress lit=false") && value($0, "mark") == 0 } == true, "the menu's dot is gone", menuDotLines().last ?? "no MENU_DOT line")
+    let plain = menuSays(new: false)
+    check(plain.0, "...and the menu says nothing new", plain.1)
+    check(gutter(progressLit: false, correctionsOn: true).0, "with the dot gone the entries stay in line", gutter(progressLit: false, correctionsOn: true).1)
+    print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))")
+    finish(failures == 0 ? 0 : 1)
+}
+if ["insight", "sentence", "seenfirst", "unshown"].contains(mode) { insightLock(first) }
+if mode == "longest" { insightLock(longest) }
 
 // -- the dropdown ------------------------------------------------------------
 guard app.menu("Progress") else { check(false, "menu-bar ▸ Progress opens"); finish(1) }
@@ -224,7 +411,7 @@ func says(_ s: String) -> Bool { until(4, { text(panel).contains(packed(s)) ? tr
 func place(_ s: String) -> CGRect? { find(panel, role: kAXStaticTextRole, where: { $0 == s }).flatMap { frame($0.element) } }
 let dates = DateFormatter(); dates.dateFormat = "EEEE, d MMMM"
 check(says("Progress") && says(dates.string(from: Date())), "header: Progress and today's date", screenText(panel))
-if mode == "steady" {
+if mode == "steady" || mode == "noisy" {
     check(says("Here’s your week") && says("Your last seven days of typing, just as they went."),
           "two alike weeks: the plain headline", screenText(panel))
     check(!text(panel).contains(packed("coming back")) && !text(panel).contains("Fewer"),
@@ -246,6 +433,20 @@ check(still.isEmpty && !nodes(panel).contains { ["AXTabGroup", "AXRadioButton", 
       "tabs, bars, sparklines, keyboard and top-5 list are gone", "\(still)")
 let early = ["insight", "speed", "words a minute", "WPM"]
 check(early.allSatisfy { !screenText(panel).localizedCaseInsensitiveContains($0) }, "nothing from later sub-builds", screenText(panel))
+
+// Silence: nothing earned, so nothing anywhere.
+wait(2)
+check(app.statusItem().contains("TenCalmDigits") && !dotLit(), "silent: the menu-bar icon says its name and nothing new", app.statusItem())
+check(marker(panel) == nil, "silent: no \"new\" marker", screenText(panel))
+check(!dotLines().isEmpty && !dotLines().contains { $0.contains("lit=true") }, "silent: the icon never held a dot", dotLines().joined(separator: " / "))
+if let counted = place("words with no corrected slip · last 7 days"), let c = place("Coordination") {
+    let between = nodes(panel).filter { n in !n.texts.isEmpty && (frame(n.element).map { $0.height > 0 && $0.minY >= counted.maxY && $0.maxY <= c.minY } ?? false) }
+    check(between.isEmpty, "silent: the space under the hero is empty", "\(between.map { $0.texts })")
+} else { check(false, "silent: the space under the hero can be located", screenText(panel)) }
+check(shownRules(dataDir).isEmpty, "silent: nothing is marked shown", "\(shownRules(dataDir))")
+check(!menuDotLines().isEmpty && !menuDotLines().contains { $0.contains("lit=true") }, "silent: no menu entry ever held a dot", menuDotLines().joined(separator: " / "))
+check(until(8, { gutter(progressLit: false, correctionsOn: false).0 ? true : nil }) != nil,
+      "every menu entry's text is in line; the status dot is drawn in the gutter", gutter(progressLit: false, correctionsOn: false).1)
 
 let window = frame(panel)!
 let outside = nodes(panel).filter { n in !n.texts.isEmpty && (frame(n.element).map { !window.insetBy(dx: -1, dy: -1).contains($0) } ?? false) }

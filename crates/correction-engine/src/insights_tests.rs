@@ -295,6 +295,11 @@ const BANNED: &[&str] = &[
     "soon", "yet", "coming", "mistake", "mistakes", "error", "errors", "must", "need", "try",
 ];
 
+/// Words that refer to something said somewhere else.
+const POINTS_ELSEWHERE: &[&str] = &["that", "those", "above", "previous", "previously", "again", "also", "same", "such"];
+/// First words that only make sense after an earlier sentence.
+const OPENS_MID_THOUGHT: &[&str] = &["it", "they", "these", "this", "both", "most", "and", "but", "so", "which"];
+
 fn banned_in(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphabetic())
         .map(str::to_lowercase)
@@ -339,15 +344,24 @@ fn no_rendered_sentence_uses_a_banned_word_and_each_says_what_it_counts() {
         assert!(s.contains("slip") || s.contains("came out"), "says what is counted: {s}");
         assert!(!s.contains("{"), "{s}");
     }
+    // Shown one at a time, with nothing else on screen: none may lean on another.
+    for i in &every_branch {
+        let s = sentence(i);
+        let words: Vec<String> = s.split(|c: char| !c.is_alphabetic()).map(str::to_lowercase).collect();
+        let leaning: Vec<&String> = words.iter().filter(|w| POINTS_ELSEWHERE.contains(&w.as_str())).collect();
+        assert!(leaning.is_empty(), "{leaning:?} points at something not on screen: {s}");
+        assert!(!OPENS_MID_THOUGHT.contains(&words[0].as_str()), "opens mid-thought: {s}");
+        assert!(s.contains("last 28 complete days") || s.contains("the 7 days from"), "says its own period: {s}");
+    }
     // Every branch, word for word: each says exactly what it counted.
     let said: Vec<String> = every_branch.iter().map(sentence).collect();
     assert_eq!(
         said,
         vec![
             "A first read of the last 28 complete days: you corrected a small letter slip in 142 of 5,010 words (2.8%).",
-            "Most of those slips were precision: 135 precision (a wrong, extra or missing letter) and 7 coordination (two neighbouring letters swapped).",
-            "Most of those slips were coordination: 30 precision (a wrong, extra or missing letter) and 112 coordination (two neighbouring letters swapped).",
-            "Those slips were a mix, with neither kind at 60%: 80 precision (a wrong, extra or missing letter) and 62 coordination (two neighbouring letters swapped).",
+            "Of the slips you corrected in the last 28 complete days, most were precision: 135 precision (a wrong, extra or missing letter) and 7 coordination (two neighbouring letters swapped).",
+            "Of the slips you corrected in the last 28 complete days, most were coordination: 30 precision (a wrong, extra or missing letter) and 112 coordination (two neighbouring letters swapped).",
+            "The slips you corrected in the last 28 complete days were a mix, with neither kind at 60%: 80 precision (a wrong, extra or missing letter) and 62 coordination (two neighbouring letters swapped).",
             "In the last 28 complete days, these letters came out as another key more often than your letters overall, counted where you corrected it: i (59 of 5,900 times). Dropped, doubled and swapped letters are not in this count.",
             "In the last 28 complete days, these letters came out as another key more often than your letters overall, counted where you corrected it: i (59 of 5,900 times) and o (51 of 5,900 times). Dropped, doubled and swapped letters are not in this count.",
             "In the last 28 complete days, these letters came out as another key more often than your letters overall, counted where you corrected it: i (59 of 5,900 times), o (51 of 5,900 times) and y (19 of 5,900 times). Dropped, doubled and swapped letters are not in this count.",
