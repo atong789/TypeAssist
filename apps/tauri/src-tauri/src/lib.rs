@@ -6,6 +6,7 @@
 mod accept_check;
 mod accept_taps;
 mod allow_list;
+mod attention;
 mod backup;
 mod data_manifest;
 mod data_upgrade;
@@ -210,7 +211,7 @@ const UI_GREY: (u8, u8, u8) = (0x8e, 0x8e, 0x93); // system secondary grey (ligh
 fn status_dot(active: bool) -> tauri::image::Image<'static> {
     const N: u32 = 32;
     let c = N as f32 / 2.0;
-    let r = N as f32 * 0.26; // small — the old dot was full-bleed and oversized
+    let r = N as f32 * 0.33; // about 8 pt in the menu gutter: larger than the attention dot
     let ring = 3.0; // hollow-ring stroke
     let (cr, cg, cb) = if active { UI_BLUE } else { UI_GREY };
     let mut rgba = vec![0u8; (N * N * 4) as usize];
@@ -372,7 +373,18 @@ fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<CheckMenuItem<R>>
         None::<&str>,
     )?;
     let practice = MenuItem::with_id(app, "practice", "Warm-up", true, None::<&str>)?;
-    let progress = MenuItem::with_id(app, "progress", "Progress", true, None::<&str>)?;
+    // An icon item so it can carry the attention dot; plain until something in it
+    // is new.
+    let progress = IconMenuItem::with_id(app, "progress", "Progress", true, None, None::<&str>)?;
+    app.manage(attention::MenuDots(vec![(attention::PROGRESS, progress.clone())]));
+    app.manage(attention::OwnPictures(vec![
+        status_text(engine::CaptureUiState::Active),
+        status_text(engine::CaptureUiState::NotStarted),
+        status_text(engine::CaptureUiState::Stopped),
+        "Restart capture",
+        "Reconnect…",
+        attention::PROGRESS.name,
+    ]));
     let open_main = MenuItem::with_id(app, "open_main", "Open TenCalmDigits", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
     // Recovery actions — built now, but NOT in the menu while active. The
@@ -484,6 +496,7 @@ fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<CheckMenuItem<R>>
         let menu_ref = menu.clone();
         let restart = restart_item.clone();
         let reconnect = reconnect_item.clone();
+        let handle = app.clone();
         app.listen(engine::EVT_CAPTURE_UI, move |event| {
             use engine::CaptureUiState;
             let v = serde_json::from_str::<serde_json::Value>(event.payload()).ok();
@@ -516,6 +529,9 @@ fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<CheckMenuItem<R>>
                 };
                 let _ = menu_ref.insert(item, 1);
             }
+            // After the pictures and entries have changed: a new one still sits
+            // outside the menu's gutter.
+            attention::tidy_menu(&handle);
         });
     }
 
@@ -748,8 +764,8 @@ async fn import_stats(
     .map_err(|e| e.to_string())?
 }
 
-/// Tauri command: the insights speaking today, and which are new to this Mac.
-/// Read-only. No screen calls it yet.
+/// Tauri command: the insights speaking today, which are new to this Mac, and
+/// the one the dropdown shows. Read-only.
 #[tauri::command]
 async fn read_insights(app: AppHandle) -> Result<progress_reads::InsightsView, String> {
     flush_for_command(engine_sender(&app)).await;
@@ -757,15 +773,18 @@ async fn read_insights(app: AppHandle) -> Result<progress_reads::InsightsView, S
     Ok(progress_reads::read_insights(&dir, &engine::local_today()))
 }
 
-/// Tauri command: the insights speaking now have been shown. The engine records
-/// it. No screen calls it yet.
+/// Tauri command: these insights have just been shown on screen. The engine
+/// records those (only) and puts the menu-bar dot out.
 #[tauri::command]
-async fn mark_insights_seen(sender: tauri::State<'_, EngineControlSender>) -> Result<(), String> {
+async fn mark_insights_seen(
+    rules: Vec<correction_engine::insights::RuleId>,
+    sender: tauri::State<'_, EngineControlSender>,
+) -> Result<(), String> {
     let sender = sender.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (done, answered) = std::sync::mpsc::channel();
         sender
-            .send(EngineControl::MarkInsightsSeen { done })
+            .send(EngineControl::MarkInsightsSeen { rules, done })
             .map_err(|_| "the engine is not running".to_string())?;
         answered
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -1652,6 +1671,7 @@ pub fn run() {
             // Put the (hidden) main window back where the user last left it.
             restore_main_position(app.handle());
 
+            app.manage(attention::Attention::default());
             let corr_toggle = build_tray(app.handle())?;
 
             // Make the native tray menu's first keyboard focus land on the

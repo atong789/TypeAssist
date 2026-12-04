@@ -27,6 +27,9 @@ export const progressCopy = {
   coordinationCounts: "words with no letter-order slip",
   precision: "Precision",
   precisionCounts: "words with no wrong, extra or missing letter",
+  // Beside an insight sentence the first time it is shown. The sentence itself
+  // comes from the insight rules, never from here.
+  newMarker: "new",
   noWords: "No words yet today",
   wordsAfterNumber: (n: number) => (n === 1 ? "word so far today" : "words so far today"),
   doorway: "See your full progress →",

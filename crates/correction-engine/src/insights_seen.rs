@@ -81,7 +81,34 @@ impl SeenFile {
             .collect()
     }
 
-    /// This machine has just shown the rules speaking now — only those.
+    /// The sentence to show: the newest unseen rule, otherwise the newest one.
+    /// A rule not yet recorded is the newest of all; equally new ones go in rule
+    /// order. `bool` = new to this machine. `None` when nothing is speaking.
+    pub fn featured(&self, speaking: &[RuleId]) -> Option<(RuleId, bool)> {
+        let newest = |rules: &[RuleId]| {
+            rules.iter().copied().max_by_key(|r| {
+                let at = self.get(*r).map_or(u64::MAX, |e| e.first_earned_at);
+                (at, std::cmp::Reverse(*r))
+            })
+        };
+        match newest(&self.unseen(speaking)) {
+            Some(r) => Some((r, true)),
+            None => newest(speaking).map(|r| (r, false)),
+        }
+    }
+
+    /// Whether the menu-bar dot is lit: a rule speaking now, not shown here, and
+    /// first earned after the last time this machine showed anything. So showing
+    /// one sentence puts the dot out, and only something newly earned relights it.
+    pub fn has_fresh(&self, speaking: &[RuleId]) -> bool {
+        let last_shown = self.earned.iter().filter_map(|e| e.seen_at).max();
+        self.unseen(speaking).into_iter().any(|r| match (self.get(r), last_shown) {
+            (Some(e), Some(shown)) => e.first_earned_at > shown,
+            _ => true,
+        })
+    }
+
+    /// This machine has just shown these rules — only those.
     pub fn mark_seen(&mut self, speaking: &[RuleId], now: u64) {
         for r in speaking {
             let e = self.upsert(*r, now);
@@ -251,6 +278,40 @@ mod tests {
         assert_eq!(f.unseen(&[Pair]), vec![Pair]);
         f.mark_seen(&[Pair], 5);
         assert_eq!(f.get(Keys).unwrap().seen_at, None, "only what was shown is marked");
+    }
+
+    #[test]
+    fn the_newest_unseen_sentence_is_featured_then_the_newest() {
+        let mut f = SeenFile::default();
+        assert_eq!(f.featured(&[]), None, "silence");
+        f.earn(&[FirstRead, Split], 10);
+        assert_eq!(f.featured(&[FirstRead, Split]), Some((FirstRead, true)), "a tie goes in rule order");
+        f.mark_seen(&[FirstRead], 20);
+        assert_eq!(f.featured(&[FirstRead, Split]), Some((Split, true)));
+        f.mark_seen(&[Split], 30);
+        assert_eq!(f.featured(&[FirstRead, Split]), Some((FirstRead, false)), "stays, no longer new");
+        f.earn(&[Keys], 40);
+        assert_eq!(f.featured(&[FirstRead, Split, Keys]), Some((Keys, true)));
+        assert_eq!(f.featured(&[FirstRead, Split, Keys, Pair]), Some((Pair, true)), "not yet recorded = newest");
+        f.mark_seen(&[Keys], 50);
+        assert_eq!(f.featured(&[FirstRead, Split, Keys]), Some((Keys, false)));
+    }
+
+    #[test]
+    fn one_showing_puts_the_dot_out_and_only_something_newer_relights_it() {
+        let mut f = SeenFile::default();
+        assert!(!f.has_fresh(&[]), "silence has no dot");
+        f.earn(&[FirstRead, Split], 10);
+        assert!(f.has_fresh(&[FirstRead, Split]));
+        assert!(!f.has_fresh(&[]), "earned but silent now: no dot");
+        f.mark_seen(&[FirstRead], 20);
+        assert_eq!(f.unseen(&[FirstRead, Split]), vec![Split]);
+        assert!(!f.has_fresh(&[FirstRead, Split]), "the other waits inside, without the dot");
+        assert!(f.has_fresh(&[FirstRead, Split, Keys]), "newly speaking");
+        f.earn(&[Keys], 30);
+        assert!(f.has_fresh(&[FirstRead, Split, Keys]));
+        f.mark_seen(&[Keys], 40);
+        assert!(!f.has_fresh(&[FirstRead, Split, Keys]));
     }
 
     #[test]

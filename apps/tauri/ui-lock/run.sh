@@ -9,10 +9,14 @@
 #   ./run.sh --sabotage [APP]   changed data must come out RED
 #   ./run.sh --probe [APP]      also print what the screens expose
 #   ./run.sh --build [APP]      prepare the copy and compile; open nothing
+#   ./run.sh --pass=NAME [APP]  one pass only, while fixing
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 mode=green
-case "${1:-}" in --sabotage|--probe|--build) mode=${1#--}; shift ;; esac
+case "${1:-}" in
+    --sabotage|--probe|--build) mode=${1#--}; shift ;;
+    --pass=*) mode=one; one=${1#--pass=}; shift ;;
+esac
 app="${1:-$here/../../../target/aarch64-apple-darwin/release/bundle/macos/TenCalmDigits.app}"
 [ -d "$app" ] || { echo "no app at $app — build it first"; exit 2; }
 # Not under $TMPDIR: the app refuses to start from a path with a symlink (/var).
@@ -40,14 +44,21 @@ say "U I lock starting. Hands off." &
 case $mode in
     green)
         status=0
-        for fixture in green steady; do
-            echo "===== pass: $([ $fixture = green ] && echo 'a clearly better week' || echo 'two alike weeks')"
+        for fixture in green steady insight longest; do
+            case $fixture in
+                green) name='a clearly better week, no insight' ;;
+                steady) name='two alike weeks, no insight' ;;
+                insight) name='two unseen insights' ;;
+                longest) name='the longest sentence' ;;
+            esac
+            echo "===== pass: $name"
             pass $fixture || status=1
         done ;;
     probe) pass probe; status=$? ;;
+    one) pass "$one"; status=$? ;;
     sabotage)
         status=0
-        for broken in words window claim recent pattern; do
+        for broken in words window claim recent pattern sentence seenfirst unshown noisy; do
             echo "===== data changed: $broken (must be RED)"
             pass $broken; got=$?
             [ $got = 1 ] || { echo "NOT RED (exit $got): $broken"; status=1; }

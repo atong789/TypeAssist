@@ -1,8 +1,9 @@
 <!-- The menu-bar Progress glance: a calm 400×600 dark card. One headline, the
-     week's accuracy, its two parts, today's words, and a doorway into the app.
-     No charts, tabs or lists: detail lives in the app. Read-only. Every number
-     arrives ready to print from `read_progress_glance`; every sentence is in
-     lib/progressCopy.ts. The space under the hero is the insight sentence's. -->
+     week's accuracy, one insight sentence, accuracy's two parts, today's words,
+     and a doorway into the app. No charts, tabs or lists: detail lives in the
+     app. It changes nothing but which insights count as shown. Numbers arrive
+     ready to print from `read_progress_glance` and the insight sentence from
+     `read_insights`; every other sentence is in lib/progressCopy.ts. -->
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { listen } from "@tauri-apps/api/event";
@@ -22,7 +23,16 @@
     fewer_slips_than_week_before: boolean;
   }
 
+  interface Featured {
+    rule: string;
+    text: string;
+    new: boolean;
+  }
+
   let glance: Glance | null = null;
+  /** `null` is silence: the space stays empty. */
+  let insight: Featured | null = null;
+  let opening = 0;
   let unreadable = false;
 
   // "Tuesday, 3 June". Recomputed on every open: the window is reused.
@@ -59,6 +69,25 @@
         glance = null;
         unreadable = true;
       });
+  }
+
+  // Only for a panel the person has opened: this window also loads, hidden, when
+  // the app starts. A sentence is marked shown after it is on screen.
+  async function showInsight() {
+    const mine = ++opening;
+    insight = null;
+    try {
+      const view = await invoke<{ featured: Featured | null }>("read_insights");
+      if (mine !== opening) return;
+      insight = view.featured;
+      if (!insight?.new) return;
+      const shown = insight.rule;
+      await tick();
+      if (mine !== opening || !(await getCurrentWindow().isVisible())) return;
+      await invoke("mark_insights_seen", { rules: [shown] });
+    } catch (e) {
+      console.error("insight read failed:", e);
+    }
   }
 
   let rootEl: HTMLElement;
@@ -102,7 +131,10 @@
 
   onMount(() => {
     arrive();
-    const unlisten = listen("progress://open", arrive);
+    const unlisten = listen("progress://open", () => {
+      arrive();
+      showInsight();
+    });
     return () => {
       unlisten.then((f) => f());
     };
@@ -138,8 +170,14 @@
     </section>
   {/if}
 
-  <!-- Kept clear for the insight sentence. -->
-  <div class="insight-slot"></div>
+  <div class="insight-slot" aria-live="polite">
+    {#if insight}
+      <p class="insight">
+        {#if insight.new}<span class="chip">{copy.newMarker}</span>{/if}
+        {insight.text}
+      </p>
+    {/if}
+  </div>
 
   {#each parts as part}
     <section class="part">
@@ -192,7 +230,7 @@
     position: relative;
     box-sizing: border-box;
     height: 100vh;
-    padding: 1.25rem 1.5rem 1.1rem;
+    padding: 1rem 1.5rem 1.1rem;
     border-radius: 16px;
     border: 1px solid #38383e;
     background: var(--card);
@@ -241,7 +279,7 @@
   }
 
   .greeting {
-    margin-top: 1.1rem;
+    margin-top: 0.7rem;
     min-height: 3.6rem;
   }
   .headline {
@@ -257,7 +295,7 @@
   }
 
   .hero {
-    margin-top: 0.9rem;
+    margin-top: 0.5rem;
   }
   .hero h2 {
     color: var(--soft);
@@ -277,12 +315,34 @@
     line-height: 1.35;
   }
 
+  /* Empty when silent. A long sentence takes a little of the space above
+     today's words. */
   .insight-slot {
-    flex: 0 0 5.75rem;
+    flex: 0 0 auto;
+    box-sizing: border-box;
+    min-height: 5.75rem;
+    padding: 0.35rem 0 0.3rem;
+  }
+  .insight {
+    color: #e2e2e8;
+    font-size: 0.8125rem;
+    line-height: 1.3;
+  }
+  .chip {
+    float: right;
+    margin: 0 0 0.15rem 0.6rem;
+    padding: 0.05rem 0.45rem;
+    border-radius: 5px;
+    background: #1a66d9;
+    color: #ffffff;
+    font-size: 0.6875rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
   }
 
   .part + .part {
-    margin-top: 0.8rem;
+    margin-top: 0.55rem;
   }
   .part-head {
     display: flex;
@@ -315,7 +375,7 @@
     margin-top: auto;
   }
   .today {
-    margin-bottom: 0.7rem;
+    margin-bottom: 0.45rem;
     color: var(--soft);
     font-size: 0.9375rem;
   }
@@ -332,7 +392,7 @@
     gap: 0.1rem;
     width: 100%;
     min-height: 56px;
-    padding: 0.6rem 0.9rem;
+    padding: 0.5rem 0.9rem;
     border: none;
     border-radius: 12px;
     background: #24344a;

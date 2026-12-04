@@ -118,6 +118,16 @@ pub struct InsightsView {
     pub insights: Vec<InsightLine>,
     /// Rules speaking now that this machine hasn't shown.
     pub unseen: Vec<correction_engine::insights::RuleId>,
+    /// The one sentence for the dropdown; `None` is silence.
+    pub featured: Option<FeaturedInsight>,
+}
+
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+pub struct FeaturedInsight {
+    pub rule: correction_engine::insights::RuleId,
+    pub text: String,
+    /// Not shown on this Mac before.
+    pub new: bool,
 }
 
 /// The insights as of `today`, read from the data folder. Never writes, moves or
@@ -132,7 +142,12 @@ pub fn read_insights(dir: &std::path::Path, today: &str) -> InsightsView {
     let speaking = insights::insights(&ledger, today);
     let rules: Vec<_> = speaking.iter().map(insights::Insight::rule).collect();
     let seen = insights_seen::peek(&dir.join(insights_seen::SEEN_FILE));
+    let featured = seen.featured(&rules).and_then(|(rule, new)| {
+        let i = speaking.iter().find(|i| i.rule() == rule)?;
+        Some(FeaturedInsight { rule, text: insights_copy::sentence(i), new })
+    });
     InsightsView {
+        featured,
         unseen: seen.unseen(&rules),
         insights: speaking
             .iter()
@@ -150,15 +165,18 @@ mod insight_read_tests {
         let d = std::env::temp_dir().join(format!("tcd-insights-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        assert!(read_insights(&d, "2027-01-15").insights.is_empty());
+        let silent = read_insights(&d, "2027-01-15");
+        assert!(silent.insights.is_empty() && silent.featured.is_none());
         let ledger = r#"{"stats_version":2,"rows":[{"date":"2027-01-14","device":"mac0","keys":{},"totals":{"words":4000,"slips":120,"coord":5,"precis":115}}]}"#;
         std::fs::write(d.join("stats_ledger.json"), ledger).unwrap();
         std::fs::write(d.join("insights_seen.json"), "{ broken").unwrap();
         let v = read_insights(&d, "2027-01-15");
         assert_eq!(v.insights.len(), 2);
         assert_eq!(v.unseen.len(), 2);
+        let f = v.featured.as_ref().expect("a sentence to show");
+        assert!(f.new && f.text == v.insights[0].text);
         let json = serde_json::to_value(&v).unwrap();
-        assert_eq!(json.as_object().unwrap().keys().collect::<Vec<_>>(), ["insights", "unseen"]);
+        assert_eq!(json.as_object().unwrap().keys().collect::<Vec<_>>(), ["featured", "insights", "unseen"]);
         assert_eq!(std::fs::read_to_string(d.join("insights_seen.json")).unwrap(), "{ broken");
         assert_eq!(std::fs::read_to_string(d.join("stats_ledger.json")).unwrap(), ledger);
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2, "nothing new on disk");
