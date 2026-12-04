@@ -29,11 +29,13 @@ let guardUnderTest = AcceptGuard(
 
 let source = CGEventSource(stateID: .privateState)
 /// Post one key and report it to the guard, as the event tap would.
-func key(_ code: CGKeyCode, _ ch: Character? = nil) {
+func key(_ code: CGKeyCode, _ ch: Character? = nil, option: Bool = false) {
     lastKey = CFAbsoluteTimeGetCurrent()
-    guardUnderTest.keyDown(isSpace: code == 0 && ch == " ")
+    guardUnderTest.hardwareKey(ch == " " ? 49 : Int64(code), shortcut: false, option: option)
     for down in [true, false] {
         let e = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)!
+        // Always set: the source otherwise carries Option into later keys.
+        e.flags = option ? .maskAlternate : []
         if let ch = ch {
             var u = Array(String(ch).utf16)
             e.keyboardSetUnicodeString(stringLength: u.count, unicodeString: &u)
@@ -152,6 +154,39 @@ var sel = CFRange(location: 3, length: 2)
 AXUIElementSetAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, AXValueCreate(.cfRange, &sel)!)
 wait(0.2); d = guardUnderTest.checkAccept(delete: 6, expected: 6, alternate: 6)
 expect("selection aborts", d == .abort(reason: "selection"), "\(d)")
+
+// ---- Delete-and-retype recovery, on a real caret ---------------------------
+
+func back(_ n: Int) { for _ in 0..<n { key(51); wait(0.1) } }
+/// Accept the newest sealed word, `typed` → `fixed`, and compare the field.
+func recover(_ name: String, _ typed: String, _ fixed: String, _ want: String) {
+    wait(0.3)
+    let d = guardUnderTest.checkAccept(delete: typed.count + 1, expected: typed.count + 1, alternate: fixed.count + 1)
+    perform(d, "\(fixed) ")
+    expect(name, text() == want, "\(d) → \(text().debugDescription)")
+}
+fresh(); type("go bacj abc"); back(5); type("j ")
+recover("typed past, Backspace x5, retype", "bacj", "back", "go back ")
+fresh(); type("go bacj "); back(2); type("j "); back(2); type("j ")
+recover("retried twice", "bacj", "back", "go back ")
+fresh(); type("go bacj thw "); back(6); type("j ")
+recover("two typos, back to the first", "bacj", "back", "go back ")
+type("thw "); recover("  ...then the second", "thw", "the", "go back the ")
+type("bacj "); back(2); type("j "); recover("  ...recovery after two accepts", "bacj", "back", "go back the back ")
+fresh(); type("go thequick "); back(6); type(" quicj ")
+recover("missing space repaired", "quicj", "quick", "go the quick ")
+fresh(); type("go thequick "); back(6); type(" quick "); type("bacj abc"); back(5); type("j ")
+recover("missing space repaired, then delete-and-retype", "bacj", "back", "go the quick back ")
+fresh(); type("go qu icj "); back(5); type("icj ")
+recover("extra space repaired", "quicj", "quick", "go quick ")
+fresh(); type("go bacj  "); back(3); type("j ")
+recover("double space", "bacj", "back", "go back ")
+
+fresh(); type("go bac xy"); key(51, option: true); wait(0.3); type("bacj ")
+let kept = text(); d = guardUnderTest.checkAccept(delete: 5, expected: 5, alternate: 5); perform(d, "back ")
+expect("after Option+Delete: refused, nothing deleted", { if case .abort = d { return true } else { return false } }() && text() == kept,
+       "\(d) → \(text().debugDescription)")
+type("ok bacj "); recover("  ...and the next typo applies", "bacj", "back", String(kept) + "ok back ")
 
 fresh()
 exit(failures == 0 ? 0 : 1)

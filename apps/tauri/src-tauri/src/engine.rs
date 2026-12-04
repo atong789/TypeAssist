@@ -7249,6 +7249,78 @@ mod word_count_lock {
 mod tests {
     use super::*;
 
+    // ---- Accept after delete-and-retype: what the helper is asked to find -----
+
+    /// The engine's line through typing and Backspace (`<`), the way the live
+    /// loop keeps it: edit the line, rebuild the tokenizer from it after a
+    /// Backspace. Returns what an accept on the newest word would ask for.
+    fn asked_after(keys: &str, target: &str) -> (String, u32, u32) {
+        let mut line: Vec<char> = Vec::new();
+        let mut caret = 0;
+        let mut t = Tokenizer::new();
+        let mut last = None;
+        for c in keys.chars() {
+            if c == '<' {
+                caret -= 1;
+                line.remove(caret);
+                t.reset_line();
+                last = None;
+                for c in line.clone() {
+                    let _ = t.observe_char(c);
+                }
+            } else {
+                caret = insert_text_char(&mut line, caret, c).unwrap();
+                if let Some(tok) = t.observe_char(c) {
+                    last = Some(tok);
+                }
+            }
+        }
+        let tok = last.expect("the newest word sealed");
+        let (expected, _) = segment_lengths(
+            &line,
+            tok.start,
+            tok.end,
+            tok.trailing.chars().count(),
+            target.len() as isize - tok.core.len() as isize,
+        );
+        (tok.core.clone(), (tok.end - tok.start + 1) as u32, expected)
+    }
+
+    /// After every repair the engine deletes the retyped word and its space, and
+    /// asks the helper to find exactly that much since a word start.
+    #[test]
+    fn after_delete_and_retype_the_engine_asks_for_the_whole_retyped_word() {
+        for (keys, word) in [
+            // typed past, Backspace x5, last letter retyped
+            ("go bacj abc<<<<<j ", "bacj"),
+            ("go bacj <<j <<j ", "bacj"),
+            // two typos: back to the first, then the second retyped
+            ("go bacj thw <<<<<<j ", "bacj"),
+            ("go bacj thw <<<<<<j thw ", "thw"),
+            // missing space repaired
+            ("go thequick <<<<<< quicj ", "quicj"),
+            // extra space inside a word repaired
+            ("go qu icj <<<<<icj ", "quicj"),
+            // double space
+            ("go bacj  <<<j ", "bacj"),
+        ] {
+            let (core, delete, expected) = asked_after(keys, "xxxx");
+            assert_eq!(core, word, "{keys:?}");
+            assert_eq!(delete as usize, word.len() + 1, "{keys:?}");
+            assert_eq!(expected, delete, "{keys:?}");
+        }
+    }
+
+    /// Typing past the word still closes the bubble (accept-after-typing-on is
+    /// not built): recovery is delete-and-retype.
+    #[test]
+    fn typing_past_the_word_still_closes_the_bubble() {
+        assert!(pending_survives(true, 8, 7, 0, ANCHORED_ACCEPT_ENABLED), "at rest");
+        for caret in 9..=12 {
+            assert!(!pending_survives(true, caret, 7, 0, ANCHORED_ACCEPT_ENABLED));
+        }
+    }
+
     // ---- QA-17: quote/punctuation strip + re-attach --------------------------
 
     /// Straight-quote matched-pair stripping (5a). Only a WRAPPING pair peels;

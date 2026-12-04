@@ -10,6 +10,11 @@ import Foundation
 /// noted where the word starts (after whitespace, a click or a caret key), read
 /// again at accept, and the difference is compared with what the engine believes.
 ///
+/// Backspace is followed: erasing back over a space returns to the earlier word
+/// start, so a word that was erased and retyped is measured from where it really
+/// begins. This only chooses which recorded start is compared — never how much
+/// is deleted — and anything the guard can't follow forgets the start (abort).
+///
 /// **Content-blind:** reads `AXSelectedTextRange` (two integers) and element
 /// identity only — never `AXValue`, never a character. In memory only.
 ///
@@ -55,9 +60,31 @@ final class AcceptGuard {
     /// the app before our tap callback ran.
     private let secondsSinceKeyDown: () -> Double
 
-    /// Word-start baseline for the word being typed, and for the one before it.
-    private var current: Caret?
-    private var previous: Caret?
+    /// One remembered word start and what has been typed since. Positions and
+    /// counts only.
+    private struct WordStart {
+        /// Where the word begins; nil = never measured.
+        var caret: Caret?
+        /// Keys typed since, not counting the space that ends the word.
+        var typed = 0
+        /// Backspace can't be followed past this one (click, Return, injection).
+        var floor = false
+        /// Reached again by erasing back to it: it must then match exactly.
+        var rewound = false
+    }
+    static let wordStartsKept = 32
+
+    private static let spaceKeycode: Int64 = 49
+    private static let backspaceKeycode: Int64 = 51
+    private static let forwardDeleteKeycode: Int64 = 117
+    private static let escapeKeycode: Int64 = 53
+    /// Return, keypad Enter, Tab: they end a word and can't be erased back over.
+    private static let breakKeycodes: Set<Int64> = [36, 76, 48]
+    /// Home / PageUp / End / PageDown / arrows — the caret moves.
+    private static let caretKeycodes: Set<Int64> = [115, 116, 119, 121, 123, 124, 125, 126]
+
+    /// Oldest first; the last one is the word being typed. Never empty.
+    private var words = [WordStart(floor: true)]
     private var lastKeyWasSpace = false
     /// Bumped by anything that invalidates a sample in flight.
     private var generation = 0
@@ -98,27 +125,88 @@ final class AcceptGuard {
 
     // MARK: - What the tap reports
 
-    /// A real keyDown. `isSpace` covers whitespace that starts a new word.
+    /// Every real keyDown, by hardware key code and modifiers only — no character.
+    /// `shortcut` = Command or Control held.
+    func hardwareKey(_ code: Int64, shortcut: Bool, option: Bool) {
+        if shortcut || Self.caretKeycodes.contains(code) {
+            caretRelocated()
+        } else if code == Self.escapeKeycode {
+            return // Escape moves nothing
+        } else if code == Self.backspaceKeycode {
+            if option { unfollowedEdit() } else { backspace() }
+        } else if code == Self.forwardDeleteKeycode {
+            unfollowedEdit()
+        } else if Self.breakKeycodes.contains(code) {
+            wordBoundary(floor: true)
+        } else if code == Self.spaceKeycode {
+            wordBoundary(floor: false)
+        } else {
+            keyDown(isSpace: false)
+        }
+    }
+
+    /// A key that types a character, or the space that ends a word.
     func keyDown(isSpace: Bool) {
+        if isSpace { return wordBoundary(floor: false) }
+        guard !isEcho() else { return }
+        generation += 1
+        lastKeyWasSpace = false
+        words[words.count - 1].typed += 1
+    }
+
+    /// A key that starts a new word.
+    private func wordBoundary(floor: Bool) {
+        guard !isEcho() else { return }
+        generation += 1
+        lastKeyWasSpace = true
+        words.append(WordStart(floor: floor))
+        if words.count > Self.wordStartsKept {
+            words.removeFirst()
+            words[0].floor = true
+        }
+        scheduleBaseline()
+    }
+
+    private func backspace() {
+        guard !isEcho() else { return }
+        generation += 1
+        lastKeyWasSpace = false
+        let last = words[words.count - 1]
+        if last.typed > 0 {
+            words[words.count - 1].typed -= 1   // LOCK:count
+        } else if words.count > 1 && !last.floor {
+            // The space that opened this word is gone: back to the earlier start.
+            words.removeLast()   // LOCK:rewind
+            words[words.count - 1].rewound = true
+        } else {
+            forget()
+        }
+    }
+
+    /// An edit whose size or place can't be known from the key.
+    private func unfollowedEdit() {
+        guard !isEcho() else { return }
+        generation += 1
+        lastKeyWasSpace = false
+        forget()
+    }
+
+    private func forget() { words = [WordStart(floor: true)] }
+
+    /// Our own injected keys come back through the tap.
+    private func isEcho() -> Bool {
         if echoLeft > 0 && now() < echoDeadline {
             echoLeft -= 1
-            return
+            return true
         }
         echoLeft = 0
-        generation += 1
-        lastKeyWasSpace = isSpace
-        if isSpace {
-            previous = current
-            current = nil
-            scheduleBaseline()
-        }
+        return false
     }
 
     /// A click, caret key, shortcut or app/focus change: old baselines are void.
     func caretRelocated() {
         generation += 1
-        previous = nil
-        current = nil
+        forget()
         afterInjection = nil
         lastKeyWasSpace = false
         scheduleBaseline()
@@ -136,7 +224,7 @@ final class AcceptGuard {
                       second.selectionLength == 0,
                       second.location == first.location,
                       CFEqual(second.element, first.element) else { return }
-                self.current = second
+                self.words[self.words.count - 1].caret = second
             }
         }
     }
@@ -148,7 +236,9 @@ final class AcceptGuard {
     func checkAccept(delete: Int, expected: Int, alternate: Int, spanEdit: Bool = false) -> Decision {
         // Sealed by a space ⇒ the word's baseline is the one before that space;
         // sealed by punctuation ⇒ no new word has started.
-        guard let base = lastKeyWasSpace ? previous : current else {
+        let index = words.count - (lastKeyWasSpace ? 2 : 1)
+        let word: WordStart? = index >= 0 ? words[index] : nil
+        guard let word = word, let base = word.caret else {
             // No baseline. If the surface has never shown a caret (this read is empty
             // too) there is nothing to measure: use the engine's count, but never for
             // a re-split. A readable caret with no baseline still aborts.
@@ -164,7 +254,8 @@ final class AcceptGuard {
         let onScreen = caret.location - base.location
         if onScreen == expected { return .inject(delete: delete, adjusted: false) }
         let adjusted = delete + (alternate - expected)
-        if onScreen == alternate && adjusted >= 0 { return .inject(delete: adjusted, adjusted: true) }
+        let exactOnly = word.rewound   // LOCK:strict
+        if !exactOnly && onScreen == alternate && adjusted >= 0 { return .inject(delete: adjusted, adjusted: true) }
         return .abort(reason: "length_changed")
     }
 
@@ -187,8 +278,7 @@ final class AcceptGuard {
                   selectionLength: 0)
         }
         generation += 1
-        previous = nil
-        current = nil
+        forget()
         echoLeft = delete + replacement.count
         echoDeadline = now() + 1.0
         // The replacement ends in the boundary, so a new word starts there.
@@ -196,7 +286,7 @@ final class AcceptGuard {
         after(0.25) { [weak self] in
             guard let self = self, mine == self.generation else { return }
             self.lastKeyWasSpace = false
-            self.current = self.readCaret()
+            self.words[self.words.count - 1].caret = self.readCaret()
         }
     }
 

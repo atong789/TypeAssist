@@ -54,11 +54,6 @@ final class EventTap {
         },
         frontPid: { NSWorkspace.shared.frontmostApplication?.processIdentifier })
 
-    /// Space / Return / keypad Enter / Tab — a new word starts after these.
-    private static let whitespaceKeycodes: Set<Int64> = [49, 36, 76, 48]
-    /// Home / PageUp / End / PageDown / arrows — the caret moves.
-    private static let caretKeycodes: Set<Int64> = [115, 116, 119, 121, 123, 124, 125, 126]
-
     /// App switch / focus change (reported by SecureFieldMonitor).
     func caretRelocated() { acceptGuard.caretRelocated() }
 
@@ -238,12 +233,10 @@ final class EventTap {
                 secure: isSecure, atMs: event.timestamp / 1_000_000)
             let code = event.getIntegerValueField(.keyboardEventKeycode)
             let shortcut = !event.flags.intersection([.maskCommand, .maskControl]).isEmpty
-            if shortcut || Self.caretKeycodes.contains(code) {
-                acceptGuard.caretRelocated()
-            } else if code != 53 { // Escape moves nothing
-                // Keycode only: no character is read ahead of the secure gate.
-                acceptGuard.keyDown(isSpace: Self.whitespaceKeycodes.contains(code))
-            }
+            // Keycode and modifiers only: no character is read ahead of the
+            // secure gate.
+            acceptGuard.hardwareKey(
+                code, shortcut: shortcut, option: event.flags.contains(.maskAlternate))
         }
 
         // NOTE: our own injection echo is dropped on the ENGINE side by an exact
