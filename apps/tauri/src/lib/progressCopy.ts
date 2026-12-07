@@ -35,3 +35,43 @@ export const progressCopy = {
   doorway: "See your full progress →",
   doorwayLine: "your keys, and the words behind them, in the app.",
 };
+
+// The app's Progress screen: the keyboard map. Plain counts of corrections,
+// never a grade. The map and the keys sentence in the menu-bar view count
+// different things over different windows, and say so.
+export const mapCopy = {
+  heading: "Your keys",
+  lens: {
+    coordination: {
+      name: "Coordination",
+      tag: "right keys, right order",
+      line: "Keys in letter-order slips, where two neighbouring letters swapped. Shaded by your recent typing.",
+    },
+    precision: {
+      name: "Precision",
+      tag: "right key, clean hit",
+      line: "Keys that came out as another key. Shaded by your recent typing.",
+    },
+  },
+  different:
+    "The keys sentence in the menu-bar view counts the last 28 complete days evenly, so it may name different keys.",
+  fewer: "fewer corrections",
+  more: "more corrections",
+  faint: "faint = a key I haven’t seen you type yet",
+  pick: "Pick a key, or use the arrow keys, to see the words behind it.",
+  noData: "I haven’t seen you type yet, so there’s nothing on the map. The keys you use fill in as I learn how you type.",
+  allWords: "Words behind the map",
+  allWordsSub: "Each one is a fix you made as you typed. The shading is built from them.",
+  showAll: "← Show all words",
+  barNote: "Longer bar = comes up more often. Not an exact count.",
+  unseen: (label: string) => `${label} — I haven’t seen you type this key yet.`,
+  tooFew: (label: string) => `${label} · too few presses yet to read`,
+  detail: {
+    precision: (label: string, pct: string) => `${label} — came out as another key on about ${pct}% of presses.`,
+    coordination: (label: string, pct: string) => `${label} — in a letter-order slip on about ${pct}% of presses.`,
+  },
+  summary: {
+    precision: (label: string, pct: string, n: string) => `${label} · came out as another key on ${pct}% of presses · ${n} presses seen`,
+    coordination: (label: string, pct: string, n: string) => `${label} · in a letter-order slip on ${pct}% of presses · ${n} presses seen`,
+  },
+};

@@ -144,6 +144,9 @@
   };
 
   let route: Route = "today";
+  // A request to land on Progress at a given lens (from the menu-bar view).
+  let progressLanding: { lens: "coordination" | "precision"; n: number } | null = null;
+  $: if (route !== "progress") progressLanding = null;
   let tabEls: HTMLButtonElement[] = [];
 
   // The nav's roving anchor: the index of the tab that holds tabindex="0" (the
@@ -243,9 +246,14 @@
   // fires on EVERY re-show, so re-focusing here covers each menu-bar open.
   onMount(() => {
     const unlistenRoute = listen<string>("app://route", (e) => {
-      const target = e.payload as Route;
+      // "progress" or "progress:<lens>".
+      const [name, lens] = e.payload.split(":");
+      const target = name as Route;
       if (tabs.some((t) => t.route === target) || target in utilityTitles) {
         route = target;
+        if (target === "progress" && (lens === "coordination" || lens === "precision")) {
+          progressLanding = { lens, n: Date.now() };
+        }
       }
       focusSelectedTab();
     });
@@ -378,7 +386,7 @@
     {#if route === "today"}
       <Today on:navigate={handleNavigate} />
     {:else if route === "progress"}
-      <Progress />
+      <Progress landing={progressLanding} />
     {:else if route === "settings"}
       <Settings />
     {:else if route === "about"}

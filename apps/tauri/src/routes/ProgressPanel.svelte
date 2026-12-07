@@ -53,8 +53,8 @@
   $: parts =
     glance?.coordination && glance?.precision
       ? [
-          { name: copy.coordination, counts: copy.coordinationCounts, share: glance.coordination },
-          { name: copy.precision, counts: copy.precisionCounts, share: glance.precision },
+          { lens: "coordination" as const, name: copy.coordination, counts: copy.coordinationCounts, share: glance.coordination },
+          { lens: "precision" as const, name: copy.precision, counts: copy.precisionCounts, share: glance.precision },
         ]
       : [];
 
@@ -99,8 +99,10 @@
       .catch((e) => console.error("progress panel hide failed:", e));
   }
 
-  function openFull() {
-    invoke("open_main_progress").catch(() => {});
+  // The doorway opens the app's Progress screen; a Coordination or Precision row
+  // opens it on that lens.
+  function openFull(lens?: "coordination" | "precision") {
+    invoke("open_main_progress", { lens: lens ?? null }).catch(() => {});
     close();
   }
 
@@ -180,16 +182,17 @@
   </div>
 
   {#each parts as part}
-    <section class="part">
-      <div class="part-head">
-        <h3>{part.name}</h3>
+    <button class="part" on:click={() => openFull(part.lens)}>
+      <span class="part-head">
+        <span class="part-name">{part.name}</span>
         <span class="part-value">{part.share.label}</span>
-      </div>
-      <div class="track" aria-hidden="true">
-        <div class="fill" style="width: {part.share.percent}%"></div>
-      </div>
-      <p class="counts">{part.counts}</p>
-    </section>
+        <svg class="more" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18" /></svg>
+      </span>
+      <span class="track" aria-hidden="true">
+        <span class="fill" style="width: {part.share.percent}%"></span>
+      </span>
+      <span class="counts">{part.counts}</span>
+    </button>
   {/each}
 
   <div class="bottom">
@@ -204,7 +207,7 @@
       </p>
     {/if}
 
-    <button class="door" bind:this={doorEl} on:click={openFull}>
+    <button class="door" bind:this={doorEl} on:click={() => openFull()}>
       <span class="door-main">{copy.doorway}</span>
       <span class="door-line">{copy.doorwayLine}</span>
     </button>
@@ -242,7 +245,6 @@
 
   h1,
   h2,
-  h3,
   p {
     margin: 0;
   }
@@ -310,6 +312,7 @@
     line-height: 1.1;
   }
   .counts {
+    display: block;
     color: var(--soft);
     font-size: 0.8rem;
     line-height: 1.35;
@@ -341,15 +344,34 @@
     text-transform: uppercase;
   }
 
+  /* A whole row opens the app's Progress screen on its lens. The padding is
+     cancelled by a negative margin, so the text stays where it was. */
+  .part {
+    display: block;
+    width: calc(100% + 1rem);
+    margin: 0 -0.5rem;
+    padding: 0 0.5rem;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
   .part + .part {
     margin-top: 0.55rem;
   }
+  .part:hover {
+    background: #26262b;
+  }
   .part-head {
     display: flex;
-    justify-content: space-between;
     align-items: baseline;
+    gap: 0.5rem;
   }
-  .part h3 {
+  .part-name {
+    flex: 1;
     font-size: 0.95rem;
     font-weight: 600;
   }
@@ -358,7 +380,12 @@
     font-weight: 600;
     font-variant-numeric: tabular-nums;
   }
+  .more {
+    align-self: center;
+    color: var(--soft);
+  }
   .track {
+    display: block;
     height: 4px;
     margin: 0.3rem 0;
     border-radius: 2px;
@@ -366,6 +393,7 @@
     overflow: hidden;
   }
   .fill {
+    display: block;
     height: 100%;
     border-radius: 2px;
     background: var(--accent);
@@ -414,6 +442,7 @@
   }
 
   .close:focus,
+  .part:focus,
   .door:focus {
     outline: 3px solid var(--focus-ring);
     outline-offset: 2px;

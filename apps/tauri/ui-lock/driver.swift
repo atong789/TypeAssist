@@ -167,7 +167,17 @@ func writeFixture(_ dir: URL, broken: String) throws {
     }
     var patterns = [pattern("teh", "the", 30), pattern("freind", "friend", 25)]   // letter order: e+h, i+e
     if broken != "pattern" { patterns.append(pattern("wprd", "word", 20)) }
-    try put("word_patterns.json", ["version": 1, "patterns": patterns, "last_now": ms, "total_observations": 75])
+    // Enough more of each kind that both lists run past the bottom of the window.
+    // The last of each (jsut, amd) has the lowest weight, so it is listed last.
+    for (typed, target, n) in [("adn", "and", 24), ("taht", "that", 22), ("waht", "what", 20), ("ahve", "have", 18),
+                               ("yuo", "you", 16), ("wiht", "with", 14), ("thier", "their", 12), ("jsut", "just", 6)] {
+        patterns.append(pattern(typed, target, Double(n)))                          // letter order
+    }
+    for (typed, target, n) in [("tgat", "that", 19), ("rhe", "the", 18), ("ghe", "the", 17), ("wiyh", "with", 16),
+                               ("jyst", "just", 15), ("ahd", "and", 14), ("hsve", "have", 13), ("amd", "and", 5)] {
+        patterns.append(pattern(typed, target, Double(n)))                          // wrong neighbouring key
+    }
+    try put("word_patterns.json", ["version": 1, "patterns": patterns, "last_now": ms, "total_observations": 75 + 250])
     func row(_ back: Int, _ words: Int, _ coord: Int, _ precis: Int) -> [String: Any] {
         ["date": day(back), "words": words, "slips": coord + precis, "coord": coord, "precis": precis]
     }
@@ -338,7 +348,8 @@ func insightLock(_ expected: String) -> Never {
         func at(_ s: String) -> CGRect? { find(w, role: kAXStaticTextRole, where: { $0 == s }).flatMap { frame($0.element) } }
         let pieces = nodes(w).filter { n in n.role == kAXStaticTextRole && n.texts.contains { $0.count > 8 && sentence.contains($0.trimmingCharacters(in: .whitespaces)) } }
             .compactMap { frame($0.element) }
-        guard let counted = at("words with no corrected slip · last 7 days"), let c = at("Coordination"), let m = marker(w).flatMap({ frame($0.element) }),
+        func row(_ n: String) -> CGRect? { find(w, role: kAXButtonRole, where: { $0.hasPrefix("\(n) ") }).flatMap { frame($0.element) } }
+        guard let counted = at("words with no corrected slip · last 7 days"), let c = row("Coordination"), let m = marker(w).flatMap({ frame($0.element) }),
               let door = find(w, role: kAXButtonRole, where: { $0.contains("See your full progress") }).flatMap({ frame($0.element) }),
               let one = pieces.first else {
             check(false, "the sentence and its marker can be located", "\(nodes(w).filter { $0.role == kAXStaticTextRole }.map { $0.texts })"); return
@@ -409,6 +420,9 @@ func text(_ w: AXUIElement) -> String { packed(screenText(w)) }
 func says(_ s: String) -> Bool { until(4, { text(panel).contains(packed(s)) ? true : nil }) != nil }
 /// The static text that says exactly this, and where it is.
 func place(_ s: String) -> CGRect? { find(panel, role: kAXStaticTextRole, where: { $0 == s }).flatMap { frame($0.element) } }
+/// The Coordination and Precision rows are buttons, which read as one name
+/// ("Coordination 99.0% words with no letter-order slip").
+func rowPlace(_ name: String) -> CGRect? { find(panel, role: kAXButtonRole, where: { $0.hasPrefix("\(name) ") }).flatMap { frame($0.element) } }
 let dates = DateFormatter(); dates.dateFormat = "EEEE, d MMMM"
 check(says("Progress") && says(dates.string(from: Date())), "header: Progress and today's date", screenText(panel))
 if mode == "steady" || mode == "noisy" {
@@ -421,9 +435,11 @@ if mode == "steady" || mode == "noisy" {
           "a clearly better week: the headline and its comparison", screenText(panel))
 }
 check(says("Accuracy") && place("94%") != nil, "hero: accuracy 94%", screenText(panel))
+/// The hero's number, for comparing with the app screen's header.
+let heroLabel = nodes(panel).first { $0.role == kAXStaticTextRole && $0.texts.contains { $0.range(of: "^\\d+%$", options: .regularExpression) != nil } }?.texts.first ?? ""
 check(says("words with no corrected slip · last 7 days"), "the hero says what it counts")
-check(says("Coordination") && place("99.0%") != nil && says("words with no letter-order slip"), "coordination as accuracy, with what it counts", screenText(panel))
-check(says("Precision") && place("94.9%") != nil && says("words with no wrong, extra or missing letter"), "precision as accuracy, with what it counts", screenText(panel))
+check(says("Coordination 99.0% words with no letter-order slip"), "coordination as accuracy, with what it counts", screenText(panel))
+check(says("Precision 94.9% words with no wrong, extra or missing letter"), "precision as accuracy, with what it counts", screenText(panel))
 check(says("1,101") && says("words so far today"), "today's words", screenText(panel))
 check(says("See your full progress →") && says("your keys, and the words behind them, in the app."), "the doorway and its line", screenText(panel))
 
@@ -439,7 +455,7 @@ wait(2)
 check(app.statusItem().contains("TenCalmDigits") && !dotLit(), "silent: the menu-bar icon says its name and nothing new", app.statusItem())
 check(marker(panel) == nil, "silent: no \"new\" marker", screenText(panel))
 check(!dotLines().isEmpty && !dotLines().contains { $0.contains("lit=true") }, "silent: the icon never held a dot", dotLines().joined(separator: " / "))
-if let counted = place("words with no corrected slip · last 7 days"), let c = place("Coordination") {
+if let counted = place("words with no corrected slip · last 7 days"), let c = rowPlace("Coordination") {
     let between = nodes(panel).filter { n in !n.texts.isEmpty && (frame(n.element).map { $0.height > 0 && $0.minY >= counted.maxY && $0.maxY <= c.minY } ?? false) }
     check(between.isEmpty, "silent: the space under the hero is empty", "\(between.map { $0.texts })")
 } else { check(false, "silent: the space under the hero can be located", screenText(panel)) }
@@ -453,7 +469,7 @@ let outside = nodes(panel).filter { n in !n.texts.isEmpty && (frame(n.element).m
 check(outside.isEmpty, "everything is inside the window — nothing to scroll", "\(outside.map { $0.texts })")
 check(!nodes(panel).contains { $0.role == "AXScrollBar" }, "no scroll bar")
 if let h = place("Accuracy"), let big = place("94%"), let counted = place("words with no corrected slip · last 7 days"),
-   let c = place("Coordination"), let pr = place("Precision"),
+   let c = rowPlace("Coordination"), let pr = rowPlace("Precision"),
    let t = find(panel, role: kAXStaticTextRole, where: { $0.hasPrefix("1,101") }).flatMap({ frame($0.element) }),
    let door = find(panel, role: kAXButtonRole, where: { $0.contains("See your full progress") }).flatMap({ frame($0.element) }) {
     check(h.minY < big.minY && big.minY < c.minY && c.minY < pr.minY && pr.minY < t.minY && t.maxY <= door.minY,
@@ -462,7 +478,7 @@ if let h = place("Accuracy"), let big = place("94%"), let counted = place("words
     check(big.height >= 60, "the hero number is large", "\(big)")
     check(window.maxY - door.maxY <= 30 && door.height >= 44, "the doorway sits at the bottom and is a large target", "\(door)")
 } else {
-    let missing = ["Accuracy", "94%", "words with no corrected slip · last 7 days", "Coordination", "Precision"].filter { place($0) == nil }
+    let missing = ["Accuracy", "94%", "words with no corrected slip · last 7 days"].filter { place($0) == nil } + ["Coordination", "Precision"].filter { rowPlace($0) == nil }
     check(false, "the pieces can be located", "not found: \(missing) · static texts: \(nodes(panel).filter { $0.role == kAXStaticTextRole }.map { $0.texts })")
 }
 
@@ -475,12 +491,18 @@ func focused() -> String {
 func focusIs(_ s: String) -> Bool { until(3, { focused().contains(s) ? true : nil }) != nil }
 func closed() -> Bool { until(4, { app.window(width: 380...420) == nil ? true : nil }) != nil }
 func reopen() -> AXUIElement? { app.menu("Progress") ? until(8, { app.window(width: 380...420) }) : nil }
-check(nodes(panel).filter { $0.role == kAXButtonRole }.count == 2, "two controls: close and the doorway")
+check(nodes(panel).filter { $0.role == kAXButtonRole }.count == 4, "four controls: close, the two rows, the doorway")
+let rowFrames = ["Coordination", "Precision"].compactMap { n in find(panel, role: kAXButtonRole, where: { $0.hasPrefix(n) }).flatMap { frame($0.element) } }
+check(rowFrames.count == 2 && rowFrames.allSatisfy { $0.height >= 44 && window.contains($0) }, "the Coordination and Precision rows are large buttons", "\(rowFrames)")
 check(focusIs("See your full progress"), "on open, focus is on the doorway", focused())
 app.key(48)
 check(focusIs("Close progress"), "Tab moves to close", focused())
 app.key(48)
-check(focusIs("See your full progress"), "Tab again returns: focus stays inside", focused())
+check(focusIs("Coordination"), "Tab reaches the Coordination row", focused())
+app.key(48)
+check(focusIs("Precision"), "Tab reaches the Precision row", focused())
+app.key(48)
+check(focusIs("See your full progress"), "Tab returns to the doorway: focus stays inside", focused())
 app.key(53)
 check(closed(), "Esc closes the dropdown")
 if reopen() != nil {
@@ -499,6 +521,11 @@ guard let main = until(8, { app.window(width: 760...800) }) else {
 if mode == "probe" { wait(1.5); dump(main) }
 check(true, "Return on the doorway opens the app window")
 check(closed(), "...and the dropdown closes")
+let coordLine = "Keys in letter-order slips, where two neighbouring letters swapped. Shaded by your recent typing."
+let precLine = "Keys that came out as another key. Shaded by your recent typing."
+let different = "The keys sentence in the menu-bar view counts the last 28 complete days evenly, so it may name different keys."
+/// The header reads as one piece of text: "94% words with no corrected slip · last 7 days".
+func mainText(_ s: String) -> Node? { find(main, role: kAXStaticTextRole, where: { $0 == s || $0.hasPrefix("\(s) ") || $0.hasSuffix(" \(s)") }) }
 // A map key is a toggle to accessibility (AXCheckBox), not a plain button.
 func mapKey(_ letter: String) -> Node? { find(main, role: kAXCheckBoxRole, where: { $0.hasPrefix("\(letter) — ") }) }
 let letters = "qwertyuiopasdfghjklzxcvbnm".map(String.init)
@@ -512,16 +539,114 @@ if frames.count == 26, let w = frame(main) {
 }
 func rows() -> String { packed(screenText(main)) }
 func shows(_ s: String) -> Bool { until(4, { rows().contains(packed(s)) ? true : nil }) != nil }
+let mainWindow = frame(main)!
+/// Where the page title sits in the window on arrival: the top of the screen.
+/// (The title, not a key: the two lenses' captions differ in length, so the keys
+/// sit a line higher on one.)
+func titleTop(_ w: AXUIElement) -> CGFloat? {
+    nodes(w).filter { $0.role == kAXStaticTextRole && $0.texts.contains("Progress") }
+        .compactMap { frame($0.element) }
+        .first { f in frame(w).map { f.minX > $0.minX + 200 && f.height < 60 } ?? false }
+        .flatMap { t in frame(w).map { t.minY - $0.minY } }
+}
+let topY = titleTop(main) ?? 0
+let counts = "words with no corrected slip · last 7 days"
+check(!heroLabel.isEmpty && find(main, role: kAXStaticTextRole, where: { $0 == "\(heroLabel) \(counts)" }) != nil,
+      "the header's accuracy is the menu-bar view's: same number, same window (\(heroLabel))", screenText(main))
+let titles = nodes(main).filter { $0.texts.contains("Progress") && (frame($0.element).map { $0.minX > mainWindow.minX + 200 && $0.height < 60 } ?? false) }.compactMap { frame($0.element) }
+if let title = titles.first, let acc = find(main, role: kAXStaticTextRole, where: { $0 == "\(heroLabel) \(counts)" }).flatMap({ frame($0.element) }), frames.count == 26,
+   let space = find(main, role: kAXCheckBoxRole, where: { $0.hasPrefix("Space bar — ") }).flatMap({ frame($0.element) }) {
+    check(acc.maxX > mainWindow.midX && acc.minY < frames[0].minY, "the accuracy sits quietly in the header, right-aligned above the map", "\(acc)")
+    let board = frames.reduce(space) { $0.union($1) }
+    let content = (title.minX + acc.maxX) / 2
+    check(abs(board.midX - content) <= 8, "the keyboard is centred in the screen", "keyboard \(board.midX) content \(content)")
+    check(board.maxY <= mainWindow.maxY - 8, "the whole keyboard is above the fold", "\(board.maxY) vs \(mainWindow.maxY)")
+} else { check(false, "the header, keyboard and space bar can be located", "\(titles) \(frames.count)") }
+check(shows(coordLine) && shows(different), "the Coordination lens says what it counts, and that the keys sentence may differ", screenText(main))
 check(shows("tehcorrectedtothe") && shows("freindcorrectedtofriend"), "both letter-order words are listed at first", screenText(main))
 if let k = mapKey("h") {
     check(app.press(k), "a key can be pressed")
     check(shows("The h key"), "pressing h picks the h key", screenText(main))
+    check(mainText("The h key").flatMap { frame($0.element) }.map { $0.maxY <= mainWindow.maxY } == true, "the words behind the key start above the fold", "\(String(describing: mainText("The h key").flatMap { frame($0.element) }))")
     check(shows("tehcorrectedtothe") && !rows().contains("freind"), "only the words behind h are listed", screenText(main))
 } else { check(false, "the h key is found", screenText(main)) }
 if let lens = find(main, role: kAXRadioButtonRole, where: { $0 == "Precision" }), app.press(lens), let k = mapKey("o") {
     _ = app.press(k)
     check(shows("wprdcorrectedtoword") && !rows().contains("tehcorrected"), "the Precision lens lists the made-up wrong-key word under o", screenText(main))
+    check(shows(precLine) && !rows().contains(packed(coordLine)) && shows(different), "the Precision lens says what it counts instead", screenText(main))
 } else { check(false, "the Precision lens and the o key can be pressed", screenText(main)) }
+
+// -- the dropdown's rows open the app on their lens ----------------------------
+func lensOn(_ w: AXUIElement) -> String {
+    ["Coordination", "Precision"].first { name in
+        find(w, role: kAXRadioButtonRole, where: { $0 == name }).flatMap { attr($0.element, kAXValueAttribute) as? NSNumber }?.intValue == 1
+    } ?? "none"
+}
+func closeMain(_ w: AXUIElement) {
+    if let b = attr(w, kAXCloseButtonAttribute) { AXUIElementPerformAction(b as! AXUIElement, kAXPressAction as CFString) }
+    check(until(4, { app.window(width: 760...800) == nil ? true : nil }) != nil, "the app window closes")
+}
+func tapRow(_ name: String) -> AXUIElement? {
+    guard let p = reopen(), let row = find(p, role: kAXButtonRole, where: { $0.hasPrefix(name) }) else { check(false, "the \(name) row is found"); return nil }
+    _ = until(4, { frame(row.element) })
+    AXUIElementPerformAction(row.element, kAXPressAction as CFString)
+    return until(8, { app.window(width: 760...800) })
+}
+closeMain(main)
+if let w = tapRow("Precision") {
+    check(until(4, { lensOn(w) == "Precision" ? true : nil }) != nil, "tapping the Precision row opens the app on the Precision lens", lensOn(w))
+    check(until(4, { screenText(w).contains("wprd") ? true : nil }) != nil && !screenText(w).contains("tehcorrected"), "...with the Precision words listed", screenText(w))
+    check(closed(), "...and the dropdown closes")
+} else { check(false, "tapping the Precision row opens the app window") }
+closeMain(until(2, { app.window(width: 760...800) }) ?? main)
+if let w = tapRow("Coordination") {
+    check(until(4, { lensOn(w) == "Coordination" ? true : nil }) != nil, "tapping the Coordination row opens the app on the Coordination lens, even after Precision", lensOn(w))
+    check(until(4, { screenText(w).contains("teh") ? true : nil }) != nil && !screenText(w).contains("wprd"), "...with the letter-order words listed", screenText(w))
+} else { check(false, "tapping the Coordination row opens the app window") }
+
+// -- arriving, landing and changing lens all show the keyboard first -----------
+func keyTop(_ w: AXUIElement) -> CGFloat? { titleTop(w) }
+func atTop(_ w: AXUIElement) -> Bool { until(4, { keyTop(w).map { abs($0 - topY) <= 3 } == true ? true : nil }) != nil }
+func scrolled(_ w: AXUIElement) -> Bool { until(4, { keyTop(w).map { $0 < topY - 40 } == true ? true : nil }) != nil }
+/// Read down the word list: bring a word near its end into view; if that does
+/// nothing, turn the mouse wheel over the window.
+func scrollDown(_ w: AXUIElement, to word: String) -> Bool {
+    if let row = find(w, where: { $0.contains(word) }) { AXUIElementPerformAction(row.element, "AXScrollToVisible" as CFString) }
+    if scrolled(w) { return true }
+    if let f = frame(w), let e = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -500, wheel2: 0, wheel3: 0) {
+        e.location = CGPoint(x: f.midX + 100, y: f.midY)
+        e.postToPid(app.pid)
+    }
+    return scrolled(w)
+}
+func press(_ w: AXUIElement, _ role: String, _ text: String) -> Bool {
+    guard let n = find(w, role: role, where: { $0 == text }) else { return false }
+    return app.press(n)
+}
+if var cur = until(2, { app.window(width: 760...800) }) {
+    check(scrollDown(cur, to: "jsut"), "reading down the Coordination word list scrolls the screen", "\(String(describing: keyTop(cur))) vs \(topY)")
+    check(press(cur, kAXRadioButtonRole, "Precision") && atTop(cur), "switching the lens snaps back to the keyboard", "\(String(describing: keyTop(cur))) vs \(topY)")
+    check(scrollDown(cur, to: "amd"), "reading down the Precision word list scrolls the screen", "\(String(describing: keyTop(cur))) vs \(topY)")
+    closeMain(cur)
+    if let w = tapRow("Coordination") {
+        cur = w
+        check(until(4, { lensOn(w) == "Coordination" ? true : nil }) != nil && atTop(w), "tapping a dropdown row lands on its lens at the keyboard", "\(lensOn(w)) \(String(describing: keyTop(w))) vs \(topY)")
+        check(scrollDown(w, to: "jsut"), "reading down again scrolls the screen", "\(String(describing: keyTop(w))) vs \(topY)")
+        closeMain(w)
+        if reopen() != nil {
+            _ = focusIs("See your full progress")
+            app.key(36, "\r")
+            if let w2 = until(8, { app.window(width: 760...800) }) {
+                cur = w2
+                check(atTop(w2), "opening Progress from the dropdown's doorway lands at the keyboard", "\(String(describing: keyTop(w2))) vs \(topY)")
+                check(scrollDown(w2, to: "jsut"), "reading down once more scrolls the screen", "\(String(describing: keyTop(w2))) vs \(topY)")
+                // Settings is taller than Today, so it keeps the panel's scroll position.
+                _ = press(w2, kAXRadioButtonRole, "Settings"); wait(0.8)
+                check(press(w2, kAXRadioButtonRole, "Progress") && atTop(w2), "going to Progress from the sidebar lands at the keyboard", "\(String(describing: keyTop(w2))) vs \(topY)")
+            } else { check(false, "the doorway opens the app window") }
+        } else { check(false, "the dropdown reopens") }
+    } else { check(false, "tapping the Coordination row opens the app window") }
+} else { check(false, "the app window is still open for the scroll checks") }
 
 print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))")
 finish(failures == 0 ? 0 : 1)

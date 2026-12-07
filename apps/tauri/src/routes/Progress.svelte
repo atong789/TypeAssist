@@ -17,7 +17,9 @@
   import { onMount, tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import CorrectionPair from "../lib/CorrectionPair.svelte";
+  import { listen } from "@tauri-apps/api/event";
   import { devProgressState } from "../lib/previewSettings";
+  import { mapCopy, progressCopy } from "../lib/progressCopy";
 
   type Lens = "precision" | "coordination";
 
@@ -43,6 +45,38 @@
     class: string | null;
     highlight: number[];
     keys: string[];
+  }
+
+  // The accuracy the menu-bar view shows, read from the same command so the
+  // two can never differ. Absent (thin or unreadable) = nothing shown.
+  interface Glance {
+    accuracy: { label: string; percent: number } | null;
+  }
+  let glance: Glance | null = null;
+
+  // Another screen (the menu-bar view's Coordination / Precision rows) asked to
+  // land here on a lens. A new object each time, so asking twice still lands.
+  export let landing: { lens: Lens; n: number } | null = null;
+  $: if (landing) {
+    lens = landing.lens;
+    selectedKey = null;
+    toTop();
+  }
+
+  // The screen scrolls inside the app's shared panel, which keeps its position
+  // from one screen to the next. Arriving here, landing on a lens, or changing
+  // lens always shows the keyboard first; reading down the word list within one
+  // view keeps its place.
+  function toTop() {
+    tick().then(() =>
+      requestAnimationFrame(() =>
+        document.getElementById("screen-panel")?.scrollTo({ top: 0, behavior: "auto" }),
+      ),
+    );
+  }
+  function setLens(next: Lens) {
+    lens = next;
+    toTop();
   }
 
   let keyScores: KeyScore[] = [];
@@ -78,7 +112,6 @@
   // coordination corrections. Applies to the full list and the per-key drill-down.
   $: activeClass = lens === "precision" ? "precis" : "coord";
   $: activeName = lens === "precision" ? "Precision" : "Coordination";
-  $: activeCap = lens === "precision" ? "right key, clean hit" : "right keys, right order";
   $: activeRows = scopedPatterns.filter((p) => p.class === activeClass);
   $: hasShown = activeRows.length > 0;
 
@@ -171,24 +204,14 @@
 
   const labelOf = (key: string) => (key === SPACE ? "Space bar" : key);
 
-  // Per-key detail wording — verbatim shape from the design's Progress text.
+  // Per-key detail wording: plain rates, never a grade.
   function keyDetail(key: string): string {
     const label = labelOf(key);
-    if (!isLive(key)) {
-      // Faint = never pressed (v41), on either lens — never "not enough".
-      return `${label} — I haven’t seen you type this key yet.`;
-    }
+    if (!isLive(key)) return mapCopy.unseen(label);
     const k = scoreByKey.get(key)!;
-    if (lens === "precision") {
-      const v = k.precision * 100;
-      return v < 0.15
-        ? `${label} — rock steady. Barely ever mistyped.`
-        : `${label} — slips on about ${v.toFixed(1)}% of presses.`;
-    }
-    const c = k.coordination * 100;
-    return c < 0.05
-      ? `${label} — rarely swapped with its neighbours.`
-      : `${label} — turns up in about ${c.toFixed(2)}% of letter-swaps.`;
+    const v = (lens === "precision" ? k.precision : k.coordination) * 100;
+    const pct = v === 0 ? "0" : v < 0.1 ? "under 0.1" : v < 10 ? v.toFixed(1) : v.toFixed(0);
+    return mapCopy.detail[lens](label, pct);
   }
 
   // Per-key render data, computed REACTIVELY off the loaded scores. This is the
@@ -228,17 +251,10 @@
     if (!selectedKey) return "";
     const label = keyLabel(selectedKey);
     const k = scoreByKey.get(selectedKey);
-    if (!isSeen(k)) {
-      return `${label} · too few presses yet to read`;
-    }
+    if (!isSeen(k)) return mapCopy.tooFew(label);
     const pct = rawOf(k, lens) * 100;
     const pctStr = pct === 0 ? "0.0" : pct < 0.1 ? "<0.1" : fmt1(pct);
-    const presses = Math.round(k.productions).toLocaleString();
-    const what =
-      lens === "precision"
-        ? `${pctStr}% of presses mis-hit`
-        : `letter-order slips on ${pctStr}% of presses`;
-    return `${label} · ${what} · ${presses} presses seen`;
+    return mapCopy.summary[lens](label, pctStr, Math.round(k.productions).toLocaleString());
   })(lens, scoreByKey);
 
   // (The former `selectedEmpty` per-key "No … recorded" line was retired — the
@@ -252,24 +268,6 @@
   // welcome). `productions` is the master signal — coordination can't exist
   // without it — but we OR both for safety.
   $: hasAnyData = effKeyScores.some((k) => k.productions > 0 || k.coordination > 0);
-
-  // Caption — no-data-aware + lens-aware lead (v41):
-  //   • No data yet → a gentle line in Jordan's voice (the keyboard is all faint).
-  //   • With data → "tap a key…" + the faint-key meaning. Faint = never pressed on
-  //     BOTH lenses, so both say "haven't seen you type yet"; only the lead clause
-  //     (corrections vs letter-order slips) differs by lens.
-  $: caption = !hasAnyData
-    ? lens === "precision"
-      ? "I haven’t seen you type yet, so there’s nothing on the map. Keep going — the keys you lean on fill in as I learn your hands."
-      : "I haven’t seen you type yet, so there’s nothing on the map. Keep going — letter-order slips show up here as I learn your hands."
-    : lens === "precision"
-      ? "Tap a key, or use the arrow keys, to see the corrections behind it. The faint, dashed keys are ones I haven’t seen you type yet."
-      : "Tap a key, or use the arrow keys, to see the letter-order slips behind it. The faint, dashed keys are ones I haven’t seen you type yet.";
-
-  // Lens descriptor — the short "right key, clean hit" / "right keys, right order"
-  // tags, matching the menu-bar Progress glance (v41).
-  $: lensDesc =
-    lens === "precision" ? "right key, clean hit" : "right keys, right order";
 
   // Selecting a key links the map to the panel. Selection follows FOCUS (so
   // arrow-navigation reveals each key's corrections as you go) and click; the
@@ -337,11 +335,25 @@
         return;
     }
     event.preventDefault();
-    lens = LENSES[ni];
+    setLens(LENSES[ni]);
     lensEls[lens]?.focus();
   }
 
   onMount(() => {
+    load();
+    toTop();
+    // The window stays loaded when hidden: reload each time it is shown, and
+    // show the keyboard first.
+    const off = listen("app://route", () => {
+      load();
+      toTop();
+    });
+    return () => {
+      off.then((f) => f());
+    };
+  });
+
+  function load() {
     invoke<KeyScore[]>("read_key_scores")
       .then((k) => (keyScores = k ?? []))
       .catch(() => {
@@ -352,14 +364,28 @@
       .catch(() => {
         /* read-only; keep the last-known list rather than blanking */
       });
-  });
+    invoke<Glance>("read_progress_glance")
+      .then((g) => (glance = g))
+      .catch(() => (glance = null));
+  }
 </script>
 
-<header class="screen-header"><h1>Progress</h1></header>
+<header class="screen-header top">
+  <h1>Progress</h1>
+  {#if glance?.accuracy}
+    <!-- Quiet, and the same number and window as the menu-bar view. -->
+    <p class="quiet-accuracy">
+      <span class="qa-num">{glance.accuracy.label}</span>
+      <span class="qa-what">{progressCopy.accuracyCounts}</span>
+    </p>
+  {/if}
+</header>
+
+<h2 class="map-heading">{mapCopy.heading}</h2>
 
 <!-- Lens toggle — ONE Tab stop (roving tabindex); Left/Right switch within it. -->
 <div class="lens">
-  <div class="lens-toggle" role="radiogroup" aria-label="Score lens">
+  <div class="lens-toggle" role="radiogroup" aria-label="Which slips the map shows">
     <button
       class="lens-btn"
       class:on={lens === "coordination"}
@@ -367,8 +393,8 @@
       aria-checked={lens === "coordination"}
       tabindex={lens === "coordination" ? 0 : -1}
       bind:this={lensEls.coordination}
-      on:click={() => (lens = "coordination")}
-      on:keydown={onLensKeydown}>Coordination</button
+      on:click={() => setLens("coordination")}
+      on:keydown={onLensKeydown}>{mapCopy.lens.coordination.name}</button
     >
     <button
       class="lens-btn"
@@ -377,60 +403,67 @@
       aria-checked={lens === "precision"}
       tabindex={lens === "precision" ? 0 : -1}
       bind:this={lensEls.precision}
-      on:click={() => (lens = "precision")}
-      on:keydown={onLensKeydown}>Precision</button
+      on:click={() => setLens("precision")}
+      on:keydown={onLensKeydown}>{mapCopy.lens.precision.name}</button
     >
   </div>
-  <p class="lens-desc">{lensDesc}</p>
+  <p class="lens-desc">{mapCopy.lens[lens].line}</p>
 </div>
 
-<!-- Keyboard block — centred, with the caption beneath it. -->
+<!-- Keyboard block — centred, with its key and notes beneath it. -->
 <div class="kb">
-  <div class="kb-board" role="group" aria-label="{lens === 'precision' ? 'Precision' : 'Coordination'} by key">
-    {#each ROWS as row, r}
-      <div class="kb-row">
-        {#each row as key, c}
-          {@const v = keyViz.get(key)}
-          <button
-            class="kb-key"
-            class:space={key === SPACE}
-            class:muted={!v?.live}
-            class:selected={selectedKey === key}
-            style={v?.style}
-            tabindex={rovingKey === key ? 0 : -1}
-            aria-label={v?.detail}
-            aria-pressed={selectedKey === key}
-            bind:this={keyEls[key]}
-            on:click={() => selectKey(key)}
-            on:keydown={(e) => onKeyKeydown(e, r, c)}
-            on:focus={() => onKeyFocus(key)}>{key === SPACE ? "space" : key}</button
-          >
-        {/each}
-      </div>
-    {/each}
+  <div class="kb-card">
+    <div class="kb-board" role="group" aria-label="{mapCopy.lens[lens].name} by key">
+      {#each ROWS as row, r}
+        <div class="kb-row">
+          {#each row as key, c}
+            {@const v = keyViz.get(key)}
+            <button
+              class="kb-key"
+              class:space={key === SPACE}
+              class:muted={!v?.live}
+              class:selected={selectedKey === key}
+              style={v?.style}
+              tabindex={rovingKey === key ? 0 : -1}
+              aria-label={v?.detail}
+              aria-pressed={selectedKey === key}
+              bind:this={keyEls[key]}
+              on:click={() => selectKey(key)}
+              on:keydown={(e) => onKeyKeydown(e, r, c)}
+              on:focus={() => onKeyFocus(key)}>{key === SPACE ? "space" : key}</button
+            >
+          {/each}
+        </div>
+      {/each}
+    </div>
+    <div class="kb-legend" aria-hidden="true">
+      <span>{mapCopy.fewer}</span>
+      <span class="kb-ramp"></span>
+      <span>{mapCopy.more}</span>
+      <span class="kb-faint">{mapCopy.faint}</span>
+    </div>
   </div>
 
-  <p class="kb-caption">{caption}</p>
+  <p class="kb-caption">
+    {hasAnyData ? mapCopy.pick : mapCopy.noData} {mapCopy.different}
+  </p>
 </div>
 
 <!-- Corrections detail panel — linked to the map. Default (no key selected):
      the FULL list, ranked by count. A key selected: filtered to the corrections
      that involve it, under a "The X key" header with a way back. Read-only: no
      pills, no thresholds; every row is a fix the user already made. -->
-<section class="impact" aria-label="Corrections behind your slip rate" bind:this={impactEl}>
+<section class="impact" aria-label="Words behind the map" bind:this={impactEl}>
   {#if selectedKey}
     <div class="impact-head">
       <h2 class="impact-title">The {keyLabel(selectedKey)} key</h2>
       <button class="impact-clear" on:click={clearSelectionAndRefocus}>
-        ← Show all corrections
+        {mapCopy.showAll}
       </button>
     </div>
   {:else}
-    <h2 class="impact-title">What’s behind your slip rate</h2>
-    <p class="impact-sub">
-      Each one is a fix you made as you typed. Noticing them is how your keyboard map and
-      percentages take shape.
-    </p>
+    <h2 class="impact-title">{mapCopy.allWords}</h2>
+    <p class="impact-sub">{mapCopy.allWordsSub}</p>
   {/if}
 
   <!-- Per-key headline — mirrors the menu-bar popover's tap readout, above the
@@ -445,7 +478,7 @@
          line. The empty message is only for the full, no-key-selected list. -->
     {#if !selectedKey}
       <p class="impact-empty">
-        No {activeName} corrections yet — they’ll gather here as you type.
+        No {activeName} words yet — they’ll gather here as you type.
       </p>
     {/if}
   {:else}
@@ -453,7 +486,7 @@
     <div class="grp">
       <div class="grp-head">
         <span class="grp-name">{activeName}</span>
-        <span class="grp-cap">{activeCap}</span>
+        <span class="grp-cap">{mapCopy.lens[lens].tag}</span>
       </div>
       <ul class="rows">
         {#each activeRows as p}
@@ -466,7 +499,7 @@
         {/each}
       </ul>
     </div>
-    <p class="impact-note">Longer bar = comes up more often. Not an exact count.</p>
+    <p class="impact-note">{mapCopy.barNote}</p>
   {/if}
 </section>
 
@@ -477,7 +510,7 @@
     flex-direction: column;
     gap: 0.4rem;
     max-width: 34rem;
-    margin: 1.6rem auto 0;
+    margin: 1.1rem auto 0;
     width: 100%;
   }
   /* "The X key" header + the way back to the full list. */
@@ -587,9 +620,37 @@
     color: var(--text-secondary);
   }
 
-  /* ---- lens toggle (left-aligned) ---- */
+  /* ---- header: the title, and the week's accuracy said quietly ---- */
+  .top {
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 1rem;
+  }
+  .quiet-accuracy {
+    margin: 0;
+    font-size: 0.88rem;
+    color: var(--text-secondary);
+  }
+  .qa-num {
+    color: var(--focus-ring);
+    font-weight: 700;
+  }
+  .map-heading {
+    margin: 0.9rem 0 0;
+    text-align: center;
+    font-size: 0.8rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-secondary);
+  }
+
+  /* ---- lens toggle (centred) ---- */
   .lens {
-    margin: 0.5rem 0 1.6rem;
+    margin: 0.5rem 0 0.9rem;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
   }
   .lens-toggle {
     display: inline-flex;
@@ -626,8 +687,11 @@
     outline-offset: 2px;
   }
   .lens-desc {
-    margin: 0.6rem 0 0;
-    font-size: 0.88rem;
+    margin: 0.5rem 0 0;
+    max-width: 30rem;
+    text-align: center;
+    font-size: 0.85rem;
+    line-height: 1.4;
     color: var(--text-secondary);
   }
 
@@ -636,7 +700,35 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 1rem;
+    gap: 0.6rem;
+  }
+  .kb-card {
+    padding: 0.9rem 1.1rem 0.7rem;
+    border: 1px solid var(--hairline);
+    border-radius: 14px;
+  }
+  .kb-legend {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-top: 0.7rem;
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+  }
+  .kb-ramp {
+    width: 64px;
+    height: 6px;
+    border-radius: 3px;
+    background: linear-gradient(
+      to right,
+      color-mix(in srgb, var(--focus-ring) 4%, canvas),
+      color-mix(in srgb, var(--focus-ring) 84%, canvas)
+    );
+  }
+  .kb-faint {
+    margin-left: 0.6rem;
   }
   .kb-board {
     display: flex;
@@ -699,10 +791,10 @@
 
   .kb-caption {
     margin: 0;
-    max-width: 30rem;
+    max-width: 32rem;
     text-align: center;
-    font-size: 0.9rem;
-    line-height: 1.5;
+    font-size: 0.82rem;
+    line-height: 1.4;
     color: var(--text-secondary);
   }
 </style>
