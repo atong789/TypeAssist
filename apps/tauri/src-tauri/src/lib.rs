@@ -718,8 +718,13 @@ fn open_progress(app: AppHandle) {
 /// key selected). Reuses the existing `show_main` / `app://route` deep-link; the
 /// caller hides the popover.
 #[tauri::command]
-fn open_main_progress(app: AppHandle) {
-    show_main(&app, "progress");
+fn open_main_progress(app: AppHandle, lens: Option<String>) {
+    // The menu-bar view's Coordination / Precision rows land on their lens.
+    let route = match lens.as_deref() {
+        Some(l @ ("coordination" | "precision")) => format!("progress:{l}"),
+        _ => "progress".to_string(),
+    };
+    show_main(&app, &route);
 }
 
 /// Tauri command: build the real backup bundle and write it to the user-chosen

@@ -282,6 +282,9 @@ mod tests {
             "practice",
             "mistake",
             "struggl",
+            "mis-hit",
+            "trip you",
+            "hand slips",
         ] {
             assert!(!code.contains(banned), "the glance says {banned:?}");
         }
