@@ -44,12 +44,14 @@ say "U I lock starting. Hands off." &
 case $mode in
     green)
         status=0
-        for fixture in green steady insight longest; do
+        for fixture in green steady insight longest story quiet; do
             case $fixture in
                 green) name='a clearly better week, no insight' ;;
                 steady) name='two alike weeks, no insight' ;;
                 insight) name='two unseen insights' ;;
                 longest) name='the longest sentence' ;;
+                story) name='every section beneath the keyboard' ;;
+                quiet) name='every section just under its bar' ;;
             esac
             echo "===== pass: $name"
             pass $fixture || status=1
@@ -58,7 +60,7 @@ case $mode in
     one) pass "$one"; status=$? ;;
     sabotage)
         status=0
-        for broken in words window claim recent pattern sentence seenfirst unshown noisy; do
+        for broken in words window claim recent pattern sentence seenfirst unshown noisy s_trend s_plate s_noticing s_words s_drill q_over; do
             echo "===== data changed: $broken (must be RED)"
             pass $broken; got=$?
             [ $got = 1 ] || { echo "NOT RED (exit $got): $broken"; status=1; }

@@ -19,7 +19,10 @@
   import CorrectionPair from "../lib/CorrectionPair.svelte";
   import { listen } from "@tauri-apps/api/event";
   import { devProgressState } from "../lib/previewSettings";
-  import { mapCopy, progressCopy } from "../lib/progressCopy";
+  import { mapCopy, progressCopy, storyCopy } from "../lib/progressCopy";
+  import RecoveryChart from "../lib/RecoveryChart.svelte";
+  import PlateView from "../lib/PlateView.svelte";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
 
   type Lens = "precision" | "coordination";
 
@@ -54,12 +57,44 @@
   }
   let glance: Glance | null = null;
 
+  // Beneath the keyboard. Each is null (and its section absent) until its data
+  // is meaningful — decided in progress_story.rs and by the insight rules.
+  interface Story {
+    trend: {
+      weeks: { label: string; kind: "ok" | "thin" | "none"; percent: number | null; shown: string | null; words: number }[];
+      scale_min: number;
+      scale_max: number;
+      counting_change: { week: number; date: string } | null;
+    } | null;
+    plate: { taken: number; retyped: number; answered: number; days: number } | null;
+  }
+  let story: Story | null = null;
+  interface InsightsView {
+    insights: { rule: string; text: string }[];
+    unseen: string[];
+  }
+  let insightsView: InsightsView | null = null;
+  // Newest unseen first, then the rest; a sentence shows "new" until the view is reloaded.
+  let newRules = new Set<string>();
+  $: noticing = insightsView
+    ? [...insightsView.insights].sort(
+        (a, b) => Number(newRules.has(b.rule)) - Number(newRules.has(a.rule)),
+      )
+    : [];
+  // The word list: a preview of the most-slipped words, or all of them.
+  const PREVIEW_WORDS = 5;
+  const MIN_WORDS_SHOWN = 3; // fewer than this is not a list worth a section
+  let showAllWords = false;
+
   // Another screen (the menu-bar view's Coordination / Precision rows) asked to
   // land here on a lens. A new object each time, so asking twice still lands.
-  export let landing: { lens: Lens; n: number } | null = null;
+  // Every arrival from the menu bar (a lens-less one too) lands on the same
+  // fresh default: no key picked, five words, the keyboard at the top.
+  export let landing: { lens: Lens | null; n: number } | null = null;
   $: if (landing) {
-    lens = landing.lens;
+    lens = landing.lens ?? "coordination";
     selectedKey = null;
+    showAllWords = false;
     toTop();
   }
 
@@ -76,6 +111,7 @@
   }
   function setLens(next: Lens) {
     lens = next;
+    showAllWords = false;
     toTop();
   }
 
@@ -274,6 +310,7 @@
   // panel's "← Show all corrections" is the way back to the full list.
   function selectKey(key: string) {
     rovingKey = key; // the tab stop follows the selection, too
+    if (key !== selectedKey) showAllWords = false;
     selectedKey = key;
     revealResults();
   }
@@ -287,11 +324,13 @@
       suppressFocusSelect = false;
       return;
     }
+    if (key !== selectedKey) showAllWords = false;
     selectedKey = key;
     revealResults();
   }
   function clearSelectionAndRefocus() {
     selectedKey = null;
+    showAllWords = false;
     suppressFocusSelect = true;
     tick().then(() => keyEls[rovingKey]?.focus({ preventScroll: true }));
   }
@@ -367,6 +406,68 @@
     invoke<Glance>("read_progress_glance")
       .then((g) => (glance = g))
       .catch(() => (glance = null));
+    invoke<Story>("read_progress_story")
+      .then((s) => (story = s))
+      .catch(() => (story = null));
+    invoke<InsightsView>("read_insights")
+      .then((v) => {
+        insightsView = v;
+        newRules = new Set(v.unseen);
+        markIfVisible();
+      })
+      .catch(() => (insightsView = null));
+  }
+
+  // Every earned sentence is listed here; a sentence is marked shown only while
+  // this section is actually on screen in a visible window.
+  let noticingVisible = false;
+  function watchNoticing(node: HTMLElement) {
+    const io = new IntersectionObserver(
+      (entries) => {
+        noticingVisible = entries.some((e) => e.isIntersecting);
+        markIfVisible();
+      },
+      { threshold: 0.3 },
+    );
+    io.observe(node);
+    return { destroy: () => io.disconnect() };
+  }
+  async function markIfVisible() {
+    if (!noticingVisible || !insightsView || insightsView.unseen.length === 0) return;
+    const rules = insightsView.unseen;
+    try {
+      if (!(await getCurrentWindow().isVisible())) return;
+      await invoke("mark_insights_seen", { rules });
+      insightsView = { ...insightsView, unseen: [] }; // marked; the badges stay for this view
+    } catch (e) {
+      console.error("marking insights shown failed:", e);
+    }
+  }
+
+  // Reading the page by keyboard: Page Down / Page Up / Home / End scroll the
+  // screen (arrows belong to the keyboard map and the lens toggle).
+  function onPageKeys(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+    const panel = document.getElementById("screen-panel");
+    if (!panel) return;
+    const page = panel.clientHeight * 0.9;
+    switch (event.key) {
+      case "PageDown":
+        panel.scrollBy({ top: page });
+        break;
+      case "PageUp":
+        panel.scrollBy({ top: -page });
+        break;
+      case "End":
+        panel.scrollTo({ top: panel.scrollHeight });
+        break;
+      case "Home":
+        panel.scrollTo({ top: 0 });
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
   }
 </script>
 
@@ -453,57 +554,253 @@
      the FULL list, ranked by count. A key selected: filtered to the corrections
      that involve it, under a "The X key" header with a way back. Read-only: no
      pills, no thresholds; every row is a fix the user already made. -->
-<section class="impact" aria-label="Words behind the map" bind:this={impactEl}>
-  {#if selectedKey}
+<svelte:window on:keydown={onPageKeys} />
+
+{#if selectedKey}
+  <!-- A key is picked: the words behind it. -->
+  <section class="impact" aria-label="Words behind the {keyLabel(selectedKey)} key" bind:this={impactEl}>
     <div class="impact-head">
       <h2 class="impact-title">The {keyLabel(selectedKey)} key</h2>
       <button class="impact-clear" on:click={clearSelectionAndRefocus}>
-        {mapCopy.showAll}
+        {mapCopy.back}
       </button>
     </div>
-  {:else}
-    <h2 class="impact-title">{mapCopy.allWords}</h2>
-    <p class="impact-sub">{mapCopy.allWordsSub}</p>
-  {/if}
-
-  <!-- Per-key headline — mirrors the menu-bar popover's tap readout, above the
-       itemized corrections. Only when a key is selected. -->
-  {#if selectedKey}
     <p class="key-summary">{keySummary}</p>
-  {/if}
-
-  {#if !hasShown}
-    <!-- When a key is selected the headline above is the single per-key summary
-         (it already states the rate + press count), so no second "No … recorded"
-         line. The empty message is only for the full, no-key-selected list. -->
-    {#if !selectedKey}
-      <p class="impact-empty">
-        No {activeName} words yet — they’ll gather here as you type.
-      </p>
+    {#if hasShown}
+      {#if activeRows.length > PREVIEW_WORDS}
+        <p class="impact-sub">{storyCopy.words.showing(PREVIEW_WORDS, activeRows.length, activeName)}</p>
+      {/if}
+      <div class="grp">
+        <div class="grp-head">
+          <span class="grp-name">{activeName}</span>
+          <span class="grp-cap">{mapCopy.lens[lens].tag}</span>
+        </div>
+        {#if showAllWords}
+          <!-- svelte-ignore a11y-no-noninteractive-tabindex -->
+          <div class="all-words" tabindex="0" role="region" aria-label={storyCopy.words.listLabel(activeRows.length)}>
+            <ul class="rows">
+              {#each activeRows as p}
+                <li class="crow">
+                  <CorrectionPair typed={p.typed} target={p.target} highlight={p.highlight} />
+                  <span class="wbar-zone" aria-hidden="true">
+                    <span class="wbar" style="width: {barWidth(p.obs)}%"></span>
+                  </span>
+                </li>
+              {/each}
+            </ul>
+          </div>
+        {:else}
+          <ul class="rows">
+            {#each activeRows.slice(0, PREVIEW_WORDS) as p}
+              <li class="crow">
+                <CorrectionPair typed={p.typed} target={p.target} highlight={p.highlight} />
+                <span class="wbar-zone" aria-hidden="true">
+                  <span class="wbar" style="width: {barWidth(p.obs)}%"></span>
+                </span>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
+      <p class="impact-note">{mapCopy.barNote}</p>
+      {#if activeRows.length > PREVIEW_WORDS}
+        <button class="see-all" aria-expanded={showAllWords} on:click={() => (showAllWords = !showAllWords)}>
+          {showAllWords ? storyCopy.words.fewer : storyCopy.words.seeAllKey(activeRows.length, keyLabel(selectedKey))}
+        </button>
+      {/if}
     {/if}
-  {:else}
-    <!-- Only the active lens's group — never both stacked. -->
+  </section>
+{:else if activeRows.length >= MIN_WORDS_SHOWN}
+  <!-- No key picked: a preview of the most-slipped words, and the way to all of them. -->
+  <section class="impact" aria-label={storyCopy.words.title} bind:this={impactEl}>
+    <h2 class="impact-title">{storyCopy.words.title}</h2>
+    <p class="impact-sub">
+      {activeRows.length > PREVIEW_WORDS
+        ? storyCopy.words.showing(PREVIEW_WORDS, activeRows.length, activeName)
+        : storyCopy.words.every(activeRows.length, activeName)}
+    </p>
     <div class="grp">
       <div class="grp-head">
         <span class="grp-name">{activeName}</span>
         <span class="grp-cap">{mapCopy.lens[lens].tag}</span>
       </div>
-      <ul class="rows">
-        {#each activeRows as p}
-          <li class="crow">
-            <CorrectionPair typed={p.typed} target={p.target} highlight={p.highlight} />
-            <span class="wbar-zone" aria-hidden="true">
-              <span class="wbar" style="width: {barWidth(p.obs)}%"></span>
-            </span>
-          </li>
-        {/each}
-      </ul>
+      {#if showAllWords}
+        <!-- svelte-ignore a11y-no-noninteractive-tabindex -->
+        <div class="all-words" tabindex="0" role="region" aria-label={storyCopy.words.listLabel(activeRows.length)}>
+          <ul class="rows">
+            {#each activeRows as p}
+              <li class="crow">
+                <CorrectionPair typed={p.typed} target={p.target} highlight={p.highlight} />
+                <span class="wbar-zone" aria-hidden="true">
+                  <span class="wbar" style="width: {barWidth(p.obs)}%"></span>
+                </span>
+              </li>
+            {/each}
+          </ul>
+        </div>
+      {:else}
+        <ul class="rows">
+          {#each activeRows.slice(0, PREVIEW_WORDS) as p}
+            <li class="crow">
+              <CorrectionPair typed={p.typed} target={p.target} highlight={p.highlight} />
+              <span class="wbar-zone" aria-hidden="true">
+                <span class="wbar" style="width: {barWidth(p.obs)}%"></span>
+              </span>
+            </li>
+          {/each}
+        </ul>
+      {/if}
     </div>
     <p class="impact-note">{mapCopy.barNote}</p>
-  {/if}
-</section>
+    {#if activeRows.length > PREVIEW_WORDS}
+      <button class="see-all" aria-expanded={showAllWords} on:click={() => (showAllWords = !showAllWords)}>
+        {showAllWords ? storyCopy.words.fewer : storyCopy.words.seeAll(activeRows.length)}
+      </button>
+    {/if}
+  </section>
+{/if}
+
+{#if noticing.length > 0}
+  <section class="story" aria-label={storyCopy.noticing.title} use:watchNoticing>
+    <h2 class="story-title">{storyCopy.noticing.title}</h2>
+    <ul class="noticing">
+      {#each noticing as n (n.rule)}
+        <li>
+          {#if newRules.has(n.rule)}<span class="chip">new</span>{/if}
+          {n.text}
+        </li>
+      {/each}
+    </ul>
+  </section>
+{/if}
+
+{#if story?.trend}
+  <section class="story" aria-label={storyCopy.recovery.title}>
+    <h2 class="story-title">{storyCopy.recovery.title}</h2>
+    <p class="story-sub">{storyCopy.recovery.sub}</p>
+    <RecoveryChart
+      weeks={story.trend.weeks}
+      scaleMin={story.trend.scale_min}
+      scaleMax={story.trend.scale_max}
+      change={story.trend.counting_change}
+    />
+    <p class="story-note">{storyCopy.recovery.thin} · {storyCopy.recovery.gap}</p>
+    {#if story.trend.counting_change}
+      <p class="story-note">{storyCopy.recovery.changeNote}</p>
+    {/if}
+  </section>
+{/if}
+
+{#if story?.plate}
+  <section class="story" aria-label={storyCopy.plate.title}>
+    <div class="story-head">
+      <h2 class="story-title">{storyCopy.plate.title}</h2>
+      <span class="story-window">{storyCopy.plate.window}</span>
+    </div>
+    <PlateView plate={story.plate} />
+    <p class="story-note">{storyCopy.plate.footer}</p>
+  </section>
+{/if}
 
 <style>
+  /* ---- sections beneath the keyboard ---- */
+  .story {
+    max-width: 34rem;
+    margin: 2rem auto 0;
+    width: 100%;
+    padding-top: 1.2rem;
+    border-top: 1px solid var(--hairline);
+  }
+  .story-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin-bottom: 0.7rem;
+  }
+  .story-title {
+    margin: 0 0 0.4rem;
+    font-size: 1.05rem;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .story-head .story-title {
+    margin: 0;
+  }
+  .story-window {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+  }
+  .story-sub {
+    margin: 0 0 0.6rem;
+    font-size: 0.88rem;
+    line-height: 1.5;
+    color: var(--text-secondary);
+  }
+  .story-note {
+    margin: 0.6rem 0 0;
+    font-size: 0.82rem;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+  .noticing {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+  }
+  .noticing li {
+    font-size: 0.92rem;
+    line-height: 1.5;
+  }
+  .chip {
+    display: inline-block;
+    margin-right: 0.5rem;
+    padding: 0.05rem 0.45rem;
+    border-radius: 5px;
+    background: #1a66d9;
+    color: #ffffff;
+    font-size: 0.6875rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    vertical-align: 0.08em;
+  }
+  .see-all {
+    margin-top: 0.5rem;
+    min-height: 36px;
+    padding: 0.35rem 0.1rem;
+    font: inherit;
+    font-size: 0.9rem;
+    font-weight: 500;
+    color: var(--focus-ring);
+    background: transparent;
+    border: none;
+    cursor: pointer;
+  }
+  .see-all:hover {
+    text-decoration: underline;
+  }
+  .see-all:focus {
+    outline: 3px solid var(--focus-ring);
+    outline-offset: 2px;
+    border-radius: 5px;
+  }
+  /* The complete list scrolls inside its own bounded region, so the page stays
+     short; the region takes keyboard focus so the arrows scroll it. */
+  .all-words {
+    max-height: 21rem;
+    overflow-y: auto;
+    padding-right: 0.4rem;
+  }
+  .all-words:focus {
+    outline: 3px solid var(--focus-ring);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+
   /* ---- Impact detail panel — linked to the map above ---- */
   .impact {
     display: flex;
@@ -549,12 +846,6 @@
   .impact-sub {
     margin: 0 0 0.6rem;
     font-size: 0.9rem;
-    line-height: 1.5;
-    color: var(--text-secondary);
-  }
-  .impact-empty {
-    margin: 0.4rem 0 0;
-    font-size: 0.92rem;
     line-height: 1.5;
     color: var(--text-secondary);
   }

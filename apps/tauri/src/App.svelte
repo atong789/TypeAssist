@@ -145,7 +145,7 @@
 
   let route: Route = "today";
   // A request to land on Progress at a given lens (from the menu-bar view).
-  let progressLanding: { lens: "coordination" | "precision"; n: number } | null = null;
+  let progressLanding: { lens: "coordination" | "precision" | null; n: number } | null = null;
   $: if (route !== "progress") progressLanding = null;
   let tabEls: HTMLButtonElement[] = [];
 
@@ -251,8 +251,12 @@
       const target = name as Route;
       if (tabs.some((t) => t.route === target) || target in utilityTitles) {
         route = target;
-        if (target === "progress" && (lens === "coordination" || lens === "precision")) {
-          progressLanding = { lens, n: Date.now() };
+        if (target === "progress") {
+          // Every arrival is a fresh one; a named lens is where it lands.
+          progressLanding = {
+            lens: lens === "coordination" || lens === "precision" ? lens : null,
+            n: Date.now(),
+          };
         }
       }
       focusSelectedTab();

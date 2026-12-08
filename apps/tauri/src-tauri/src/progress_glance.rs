@@ -54,7 +54,7 @@ struct File {
 
 /// The share of words without such a slip, to `places` decimals. It reads 100
 /// only when there were none: rounding never hides a slip.
-fn share(words: u64, slips: u64, places: usize) -> Share {
+pub(crate) fn share(words: u64, slips: u64, places: usize) -> Share {
     let scale = 10f64.powi(places as i32);
     let exact = 100.0 * (words.saturating_sub(slips)) as f64 / words.max(1) as f64;
     let mut percent = (exact * scale).round() / scale;
@@ -115,7 +115,7 @@ fn glance(rows: &[Row], today: i64, counted_since: Option<i64>) -> Glance {
 
 /// The day the data folder took its current layout, which is when word counting
 /// last changed (0.4.0). Unknown = no comparison.
-fn counted_since(dir: &Path) -> Option<i64> {
+pub(crate) fn counted_since(dir: &Path) -> Option<i64> {
     let bytes = std::fs::read(dir.join(crate::data_upgrade::VERSION_FILE)).ok()?;
     let marker: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     day_number(&crate::engine::local_date(
