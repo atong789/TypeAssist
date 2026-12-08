@@ -129,11 +129,11 @@ final class App {
         }
         return AXUIElementPerformAction(entry, kAXPressAction as CFString) == .success
     }
-    func key(_ code: CGKeyCode, _ char: String? = nil) {
+    func key(_ code: CGKeyCode, _ char: String? = nil, shift: Bool = false) {
         let source = CGEventSource(stateID: .privateState)
         for down in [true, false] {
             let e = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)!
-            e.flags = []
+            e.flags = shift ? .maskShift : []
             if let c = char { var u = Array(c.utf16); e.keyboardSetUnicodeString(stringLength: u.count, unicodeString: &u) }
             e.postToPid(pid)
         }
@@ -166,17 +166,23 @@ func writeFixture(_ dir: URL, broken: String) throws {
         ["typed": typed, "target": target, "count": count, "last_update": ms, "consecutive_undos": 0]
     }
     var patterns = [pattern("teh", "the", 30), pattern("freind", "friend", 25)]   // letter order: e+h, i+e
-    if broken != "pattern" { patterns.append(pattern("wprd", "word", 20)) }
+    let fewWords = ["quiet", "s_words"].contains(broken)
+    if broken != "pattern" && !fewWords { patterns.append(pattern("wprd", "word", 20)) }
     // Enough more of each kind that both lists run past the bottom of the window.
     // The last of each (jsut, amd) has the lowest weight, so it is listed last.
-    for (typed, target, n) in [("adn", "and", 24), ("taht", "that", 22), ("waht", "what", 20), ("ahve", "have", 18),
+    // Story passes: the h key is in seven letter-order words (one more than a
+    // preview holds twice over), except where the drill must have nothing to expand.
+    if ["story", "storyprobe", "q_over", "s_trend", "s_plate", "s_noticing", "s_words"].contains(broken) {
+        patterns.append(pattern("hte", "the", 11)); patterns.append(pattern("hwat", "what", 8))
+    }
+    if !fewWords { for (typed, target, n) in [("adn", "and", 24), ("taht", "that", 22), ("waht", "what", 20), ("ahve", "have", 18),
                                ("yuo", "you", 16), ("wiht", "with", 14), ("thier", "their", 12), ("jsut", "just", 6)] {
         patterns.append(pattern(typed, target, Double(n)))                          // letter order
     }
     for (typed, target, n) in [("tgat", "that", 19), ("rhe", "the", 18), ("ghe", "the", 17), ("wiyh", "with", 16),
                                ("jyst", "just", 15), ("ahd", "and", 14), ("hsve", "have", 13), ("amd", "and", 5)] {
         patterns.append(pattern(typed, target, Double(n)))                          // wrong neighbouring key
-    }
+    } }
     try put("word_patterns.json", ["version": 1, "patterns": patterns, "last_now": ms, "total_observations": 75 + 250])
     func row(_ back: Int, _ words: Int, _ coord: Int, _ precis: Int) -> [String: Any] {
         ["date": day(back), "words": words, "slips": coord + precis, "coord": coord, "precis": precis]
@@ -192,6 +198,21 @@ func writeFixture(_ dir: URL, broken: String) throws {
     let alike = ["steady", "claim", "noisy"].contains(broken)
     for back in 7...13 { days.append(row(back, 900, 9, alike ? 45 : 90)) }
     days.append(row(14, 500, 200, 200))
+    // The sections beneath the keyboard. Every other pass has none of this: a
+    // fortnight of rows and no offer counts, so those sections must be absent.
+    let storyModes = ["story", "storyprobe", "quiet", "q_over", "s_trend", "s_plate", "s_noticing", "s_words", "s_drill"]
+    if storyModes.contains(broken) {
+        // Weeks of typing to look back on: 17 full weeks, or 6 where the span is too short.
+        let back = ["quiet", "s_trend"].contains(broken) ? 45 : 119
+        for b in 15...back { days.append(row(b, 900, 4, 23)) }
+        // Offer counts on the last 14 complete days: 12 shown, 5 taken, 2 retyped each
+        // → 70 taken + 28 retyped = 98. Under the bar: 7 days × 2 taken = 14 (< 20).
+        let (shown, taken, retyped, count) = ["quiet", "s_plate"].contains(broken) ? (7, 2, 0, 7) : (12, 5, 2, 14)
+        for b in 1...count {
+            let i = days.firstIndex { ($0["date"] as? String) == day(b) }!
+            days[i]["bubbles_shown"] = shown; days[i]["accepted"] = taken; days[i]["self_matched"] = retyped
+        }
+    }
     try put("progress_snapshots.json", ["version": 1, "days": days.reversed() as [[String: Any]]])
 
     // The insight rules read the stats ledger. The silent passes have none.
@@ -209,7 +230,7 @@ func writeFixture(_ dir: URL, broken: String) throws {
     if ["insight", "sentence", "seenfirst", "unshown", "longest"].contains(broken) {
         try put("allow_list.json", ["version": 1, "correction_enabled": true, "patterns": [String]()])
     }
-    if ["insight", "sentence", "seenfirst", "unshown", "noisy"].contains(broken) {
+    if ["insight", "sentence", "seenfirst", "unshown", "noisy", "story", "storyprobe", "q_over", "s_drill", "s_trend", "s_plate", "s_words"].contains(broken) {
         let extra = broken == "sentence" ? 1 : 0
         try ledger([:], ["words": 4000, "slips": 120 + extra, "coord": 5, "precis": 115 + extra])
         // As if both had been marked before ever being on screen, or the second
@@ -399,6 +420,200 @@ func insightLock(_ expected: String) -> Never {
 }
 if ["insight", "sentence", "seenfirst", "unshown"].contains(mode) { insightLock(first) }
 if mode == "longest" { insightLock(longest) }
+
+
+// -- the sections beneath the keyboard ---------------------------------------
+/// "Your most-slipped words", "What I'm noticing", "Your recovery" and "What I've
+/// taken off your plate": present when their data is meaningful, absent (and
+/// nothing in their place) when it is not, and reachable to the end by keyboard.
+func storyLock() -> Never {
+    let quiet = mode == "quiet" || mode == "q_over"   // q_over: bars cleared, so "absent" must fail
+    // Straight from the menu, so the dropdown's own sentence is never marked shown.
+    guard app.menu("Open TenCalmDigits") else { check(false, "Open TenCalmDigits is in the menu"); finish(1) }
+    guard let opened = until(8, { app.window(width: 760...800) }) else { check(false, "the app window opens"); finish(1) }
+    var main = opened
+    AXUIElementPerformAction(main, kAXRaiseAction as CFString)
+    if let tab = until(6, { find(main, role: kAXRadioButtonRole, where: { $0 == "Progress" }) }) { _ = app.press(tab) }
+    _ = until(10, { find(main, role: kAXCheckBoxRole, where: { $0.hasPrefix("q — ") }) })
+    wait(1)
+    let win = frame(main)!
+    func all() -> String { packed(screenText(main)) }
+    func has(_ s: String) -> Bool { until(4, { all().contains(packed(s)) ? true : nil }) != nil }
+    func lacks(_ s: String) -> Bool { wait(0.5); return !all().contains(packed(s)) }
+    func at(_ s: String) -> CGRect? { find(main, where: { $0 == s || $0.hasPrefix(s) }).flatMap { frame($0.element) } }
+    func focusedText() -> String {
+        guard let f = attr(app.ax, kAXFocusedUIElementAttribute) else { return "" }
+        let e = f as! AXUIElement
+        return [str(e, kAXRoleAttribute), str(e, kAXTitleAttribute), str(e, kAXDescriptionAttribute)].joined(separator: " ")
+    }
+    func button(_ prefix: String) -> Node? { find(main, role: kAXButtonRole, where: { $0.hasPrefix(prefix) }) }
+    func top() -> CGFloat? {
+        nodes(main).filter { $0.role == kAXStaticTextRole && $0.texts.contains("Progress") }.compactMap { frame($0.element) }
+            .first { $0.minX > win.minX + 200 && $0.height < 60 }.map { $0.minY - win.minY }
+    }
+    let topY = top() ?? 0
+    func inView(_ r: CGRect?) -> Bool { r.map { $0.minY >= win.minY && $0.maxY <= win.maxY } ?? false }
+    let keys = "qwertyuiopasdfghjklzxcvbnm".compactMap { ch in find(main, role: kAXCheckBoxRole, where: { s in s.hasPrefix("\(ch) — ") }) }
+    check(keys.count == 26, "the keyboard is there", "\(keys.count) keys")
+
+    let wordsT = "Your most-slipped words", noticeT = "What I’m noticing", recoverT = "Your recovery", plateT = "What I’ve taken off your plate"
+    if quiet {
+        // Below every bar: each section absent, and nothing standing in for it.
+        for t in [wordsT, noticeT, recoverT, plateT, "See all", "last 28 days", "Counting changed"] {
+            check(lacks(t), "below the bar there is no “\(t)”", screenText(main))
+        }
+        let filler = ["not enough", "coming soon", "will appear", "once you", "no data", "nothing yet"]
+        let said = all().lowercased()
+        let found = filler.filter { said.contains(packed($0)) }
+        check(found.isEmpty, "...and no placeholder in its place", "\(found) in \(screenText(main).lowercased())")
+        check(keys.count == 26, "the keyboard is untouched")
+        print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))")
+        finish(failures == 0 ? 0 : 1)
+    }
+
+    // The story pass: every section present, in order.
+    check(has(wordsT) && has(noticeT) && has(recoverT) && has(plateT), "all four sections are present", screenText(main))
+    let ys = [wordsT, noticeT, recoverT, plateT].map { at($0)?.minY }
+    check(ys.allSatisfy { $0 != nil } && zip(ys, ys.dropFirst()).allSatisfy { $0! < $1! }, "...in order: words, noticing, recovery, plate", "\(ys)")
+    let board = keys.compactMap { frame($0.element) }.reduce(CGRect.null) { $0.union($1) }
+    check(ys[0].map { $0 > board.maxY } == true, "...all beneath the keyboard", "\(String(describing: ys[0])) vs \(board.maxY)")
+    check(lacks("this month") && lacks("Ignored"), "nothing says “this month”")
+
+    // The insights are marked shown only while on screen.
+    let arrivedVisible = inView(at(noticeT))
+    wait(3)
+    check(shownRules(dataDir) == (arrivedVisible ? ["first_read", "split"] : []), "an insight below the fold is not marked shown", "\(shownRules(dataDir)) visible=\(arrivedVisible)")
+    let chips = nodes(main).filter { $0.role == kAXStaticTextRole && $0.texts.contains { $0.lowercased() == "new" } }.count
+    check(chips == 2, "both earned insights carry “new”", "\(chips)")
+
+    // Words: a subset, with a way to the whole list.
+    let total = mode == "s_drill" ? 10 : 12
+    check(has("Showing 5 of \(total)") && has("These are some of them, not all."), "the words are a labelled subset", screenText(main))
+    check(has("adncorrectedtoand") && has("wahtcorrectedtowhat") && lacks("jsut"), "...the top five, and not the rest", screenText(main))
+    if let b = button("See all \(total) words") {
+        check(app.press(b), "See all \(total) words → can be pressed")
+        check(has("jsutcorrectedtojust"), "...and the whole list is there", screenText(main))
+        let region = find(main, where: { $0 == "All \(total) words" }).flatMap { frame($0.element) }
+        check(region.map { $0.height <= 420 && $0.width <= win.width } == true, "...in its own bounded region", "\(String(describing: region)) \(win)")
+        // Show fewer words sits right after the list, so Shift+Tab from it lands on the list.
+        guard let f = until(4, { button("Show fewer words") }) else { check(false, "Show fewer words is offered", screenText(main)); finish(1) }
+        AXUIElementSetAttributeValue(f.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        wait(0.3)
+        app.key(48, shift: true)
+        check(until(3, { focusedText().contains("All \(total) words") ? true : nil }) != nil, "...which the keyboard can reach", focusedText())
+        _ = app.press(f)
+        check(has("Showing 5 of \(total)") && lacks("jsut"), "Show fewer words goes back to the five", screenText(main))
+    } else { check(false, "See all \(total) words → is offered", screenText(main)) }
+
+    // Noticing: every earned sentence, new on each.
+    check(has(first) && has(second), "every earned insight is listed", screenText(main))
+
+    // Recovery: fixed scale, one picture, the counting change marked.
+    let dates = DateFormatter(); dates.dateFormat = "d MMM"; dates.locale = Locale(identifier: "en_US_POSIX")
+    let changed = dates.string(from: Date(timeIntervalSinceNow: -30 * 86_400))
+    check(has("The scale stays fixed from 80% to 100%"), "the recovery chart states its fixed scale", screenText(main))
+    check(has("hollow = a week with too little typing to read") && has("a gap = no typing that week"), "...says how thin and missing weeks look", screenText(main))
+    check(has("Counting changed \(changed)"), "...marks the day counting changed (\(changed))", screenText(main))
+    check(has("Weekly accuracy from the week of") && has("on a fixed scale from 80% to 100%"), "...and reads out as a sentence", screenText(main))
+
+    // The plate: a rolling 28 days, said exactly so.
+    check(has("last 28 days"), "the plate is labelled last 28 days", screenText(main))
+    check(has("Taken70") && has("Retyped28"), "Taken 70 and Retyped 28", screenText(main))
+    check(lacks("Left as typed") && lacks("stayed as you typed") && lacks("offers shown"), "...and no “Left as typed”, no offers-shown total", screenText(main))
+    check(has("98 offers taken or retyped in the last 28 days"), "...the headline is Taken + Retyped: 98, over the last 28 days", screenText(main))
+    check(has("Counted from the offers I showed you in the last 28 days. Retyped can read low.") && lacks("you may not have noticed"), "...and the footer says so too", screenText(main))
+
+    // The keyboard reaches the end, and back.
+    if mode == "storyprobe" { dump(main) }
+    app.key(115)   // Home
+    check(until(4, { top().map { abs($0 - topY) <= 3 } == true ? true : nil }) != nil, "Home goes to the top", "\(String(describing: top())) vs \(topY)")
+    app.key(121)   // Page Down
+    check(until(4, { top().map { $0 < topY - 40 } == true ? true : nil }) != nil, "Page Down scrolls the screen", "\(String(describing: top())) vs \(topY)")
+    var last: CGFloat = top() ?? 0
+    for _ in 0..<14 { app.key(121); let t = top() ?? last; if t == last { break }; last = t }
+    let footer = at("Counted from the offers I showed you in the last 28 days.")
+    check(inView(footer), "Page Down reaches the end: the last line is on screen", "\(String(describing: footer)) in \(win)")
+    check(until(8, { shownRules(dataDir) == ["first_read", "split"] ? true : nil }) != nil, "paging past the insights marks them shown", "\(shownRules(dataDir))")
+    app.key(121)
+    check(top() == last, "...and stops there", "\(String(describing: top())) vs \(last)")
+    app.key(116)   // Page Up
+    check(until(4, { top().map { $0 > last + 40 } == true ? true : nil }) != nil, "Page Up comes back", "\(String(describing: top())) vs \(last)")
+    // Home and End belong to the lens toggle and the sidebar while focus is on them.
+    for _ in 0..<6 where focusedText().contains("AXRadioButton") || focusedText().contains("AXTab") { app.key(48) }
+    app.key(119)   // End
+    check(until(4, { inView(at("Counted from the offers I showed you in the last 28 days.")) ? true : nil }) != nil, "End goes to the bottom", "\(String(describing: top()))")
+    app.key(115)
+    check(until(4, { top().map { abs($0 - topY) <= 3 } == true ? true : nil }) != nil, "Home goes back to the top", "\(String(describing: top())) vs \(topY)")
+
+    // -- a picked key: preview, don't dump ---------------------------------------
+    func rowOf(_ typed: String, _ target: String) -> Bool { all().contains(packed("\(typed) corrected to \(target)")) }
+    func pickH() -> Bool {
+        guard let k = until(4, { find(main, role: kAXCheckBoxRole, where: { $0.hasPrefix("h — ") }) }) else { return false }
+        return app.press(k)
+    }
+    let missed = "Show all words"
+    check(pickH() && has("The h key"), "pressing h opens its words", screenText(main))
+    let shownOf = all().range(of: "Showing5of(\\d+)", options: .regularExpression).flatMap { Int(all()[$0].dropFirst("Showing5of".count)) } ?? 0
+    check(shownOf >= 6 || mode == "s_drill", "...as a preview: 5 of the key's \(shownOf)", screenText(main))
+    check(shownOf >= 6, "the h key has more than five words to expand", "\(shownOf)")
+    check(rowOf("teh", "the") && !rowOf("hwat", "what") && !rowOf("hte", "the"), "...the five heaviest, not the whole list", screenText(main))
+    check(button("See all \(shownOf) ") != nil, "...with “See all \(shownOf) h words →”", screenText(main))
+    check(lacks(missed), "no control says “Show all words”", screenText(main))
+    if let b = button("See all \(shownOf) ") {
+        _ = app.press(b)
+        check(rowOf("hwat", "what") && rowOf("hte", "the"), "See all expands to the whole list", screenText(main))
+        check(until(4, { button("Show fewer words") }) != nil && lacks(missed), "...and the same control now says “Show fewer words”", screenText(main))
+        if let f = button("Show fewer words") { _ = app.press(f) }
+        check(has("Showing 5 of \(shownOf)") && !rowOf("hwat", "what"), "Show fewer collapses back to five", screenText(main))
+    } else { check(false, "the drill offers See all", screenText(main)) }
+    if let back = button("← Back") ?? button("Back") {
+        _ = app.press(back)
+        check(has(wordsT) && lacks("The h key") && has("Showing 5 of \(total)"), "← Back returns to the all-keys view", screenText(main))
+    } else { check(false, "the drill has a ← Back", screenText(main)) }
+
+    // -- every arrival lands fresh -------------------------------------------------
+    func closeWindow() {
+        if let b = attr(main, kAXCloseButtonAttribute) { AXUIElementPerformAction(b as! AXUIElement, kAXPressAction as CFString) }
+        _ = until(4, { app.window(width: 760...800) == nil ? true : nil })
+    }
+    func dirty() {
+        // A key picked, its list expanded, the page scrolled, the other lens chosen.
+        if let r = find(main, role: kAXRadioButtonRole, where: { $0 == "Precision" }) { _ = app.press(r) }
+        if let r = find(main, role: kAXRadioButtonRole, where: { $0 == "Coordination" }) { _ = app.press(r) }
+        _ = pickH()
+        if let b = button("See all") { _ = app.press(b) }
+        app.key(121)
+    }
+    func fresh(_ how: String) {
+        check(until(6, { lacks("The h key") ? true : nil }) != nil && has("Showing 5 of \(total)"), "\(how): no key picked, five words", screenText(main))
+        check(until(4, { top().map { abs($0 - topY) <= 3 } == true ? true : nil }) != nil, "\(how): scrolled to the top", "\(String(describing: top())) vs \(topY)")
+        let lensNow = ["Coordination", "Precision"].first { n in find(main, role: kAXRadioButtonRole, where: { $0 == n }).flatMap { attr($0.element, kAXValueAttribute) as? NSNumber }?.intValue == 1 }
+        check(lensNow == "Coordination", "\(how): on the default lens", "\(String(describing: lensNow))")
+    }
+    // 1. the dropdown's doorway, with the window left dirty
+    dirty()
+    if let r = find(main, role: kAXRadioButtonRole, where: { $0 == "Precision" }) { _ = app.press(r) }
+    closeWindow()
+    if app.menu("Progress"), let panel = until(8, { app.window(width: 380...420) }),
+       let door = until(6, { find(panel, role: kAXButtonRole, where: { $0.contains("See your full progress") }) }) {
+        _ = app.press(door)
+        if let w = until(8, { app.window(width: 760...800) }) { main = w; wait(1); fresh("via the dropdown's Progress") }
+        else { check(false, "the doorway opens the app window") }
+    } else { check(false, "the dropdown opens") }
+    // 2. Open TenCalmDigits, then the sidebar
+    dirty()
+    closeWindow()
+    if app.menu("Open TenCalmDigits"), let w = until(8, { app.window(width: 760...800) }) {
+        main = w; wait(1)
+        if let tab = until(6, { find(main, role: kAXRadioButtonRole, where: { $0 == "Progress" }) }) { _ = app.press(tab) }
+        _ = until(8, { find(main, role: kAXCheckBoxRole, where: { $0.hasPrefix("q — ") }) })
+        wait(1)
+        fresh("via Open TenCalmDigits, then Progress in the sidebar")
+    } else { check(false, "Open TenCalmDigits opens the app window") }
+    print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))")
+    finish(failures == 0 ? 0 : 1)
+}
+if mode == "quiet" || mode == "q_over" || mode.hasPrefix("story") || mode.hasPrefix("s_") { storyLock() }
 
 // -- the dropdown ------------------------------------------------------------
 guard app.menu("Progress") else { check(false, "menu-bar ▸ Progress opens"); finish(1) }
@@ -619,18 +834,25 @@ func scrollDown(_ w: AXUIElement, to word: String) -> Bool {
     }
     return scrolled(w)
 }
+/// The preview shows five words; reading down needs the whole list.
+func expandAll(_ w: AXUIElement) {
+    if let b = find(w, role: kAXButtonRole, where: { $0.hasPrefix("See all") }) { _ = app.press(b) }
+}
 func press(_ w: AXUIElement, _ role: String, _ text: String) -> Bool {
     guard let n = find(w, role: role, where: { $0 == text }) else { return false }
     return app.press(n)
 }
 if var cur = until(2, { app.window(width: 760...800) }) {
+    expandAll(cur)
     check(scrollDown(cur, to: "jsut"), "reading down the Coordination word list scrolls the screen", "\(String(describing: keyTop(cur))) vs \(topY)")
     check(press(cur, kAXRadioButtonRole, "Precision") && atTop(cur), "switching the lens snaps back to the keyboard", "\(String(describing: keyTop(cur))) vs \(topY)")
+    expandAll(cur)
     check(scrollDown(cur, to: "amd"), "reading down the Precision word list scrolls the screen", "\(String(describing: keyTop(cur))) vs \(topY)")
     closeMain(cur)
     if let w = tapRow("Coordination") {
         cur = w
         check(until(4, { lensOn(w) == "Coordination" ? true : nil }) != nil && atTop(w), "tapping a dropdown row lands on its lens at the keyboard", "\(lensOn(w)) \(String(describing: keyTop(w))) vs \(topY)")
+        expandAll(w)
         check(scrollDown(w, to: "jsut"), "reading down again scrolls the screen", "\(String(describing: keyTop(w))) vs \(topY)")
         closeMain(w)
         if reopen() != nil {
@@ -639,6 +861,7 @@ if var cur = until(2, { app.window(width: 760...800) }) {
             if let w2 = until(8, { app.window(width: 760...800) }) {
                 cur = w2
                 check(atTop(w2), "opening Progress from the dropdown's doorway lands at the keyboard", "\(String(describing: keyTop(w2))) vs \(topY)")
+                expandAll(w2)
                 check(scrollDown(w2, to: "jsut"), "reading down once more scrolls the screen", "\(String(describing: keyTop(w2))) vs \(topY)")
                 // Settings is taller than Today, so it keeps the panel's scroll position.
                 _ = press(w2, kAXRadioButtonRole, "Settings"); wait(0.8)

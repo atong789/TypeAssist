@@ -23,6 +23,7 @@ mod os_dictionary;
 mod privacy_lock;
 mod consent_lock;
 mod progress_glance;
+mod progress_story;
 mod progress_reads;
 mod teach;
 mod resolution_diary;
@@ -1344,6 +1345,16 @@ async fn read_progress_glance(app: AppHandle) -> Result<progress_glance::Glance,
     progress_glance::read(&dir, &engine::local_today())
 }
 
+/// Tauri command: what the app's Progress screen shows beneath the keyboard (the
+/// recovery trend and the last-28-days value view), each absent until its data
+/// is meaningful. Read-only.
+#[tauri::command]
+async fn read_progress_story(app: AppHandle) -> Result<progress_story::Story, String> {
+    flush_for_command(engine_sender(&app)).await;
+    let dir = typeassist_data_dir().ok_or("no data directory (HOME unset)".to_string())?;
+    progress_story::read(&dir, &engine::local_today())
+}
+
 /// Tauri command: read `~/.typeassist/progress_snapshots.json` straight off
 /// disk for the Statistics tab — the accumulated daily history (oldest→newest),
 /// each day's words/slips/coord/precis. The engine flushes today's row live
@@ -1595,6 +1606,7 @@ pub fn run() {
             read_word_patterns,
             read_progress_stats,
             read_progress_glance,
+            read_progress_story,
             read_key_scores,
             create_backup,
             restore_preview,
