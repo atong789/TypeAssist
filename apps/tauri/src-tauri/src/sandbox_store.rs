@@ -34,14 +34,31 @@ pub fn store_id(dir: &Path, created: Option<SystemTime>) -> [u8; 16] {
     id
 }
 
-/// The id to give every window, or `None` for a normal run. Makes the folder if it
-/// is not there yet, so it has a creation time to name the storage by.
+/// The id to give every window, or `None` for the installed app.
+///
+/// * With `TYPEASSIST_DATA_DIR` set (the sandbox valve) — named from that folder's
+///   path and creation time. Makes the folder if it is not there yet, so it has a
+///   creation time.
+/// * A **debug build** (`tauri dev`, `cargo run`) without the valve — a fixed id of
+///   its own. A developer's run can never write the installed app's storage, valve
+///   or no valve.
+/// * A release build without the valve is the installed app, and keeps the
+///   default storage (a user's own choice persists as it always has).
 pub fn for_env() -> Option<[u8; 16]> {
-    let dir = std::env::var_os("TYPEASSIST_DATA_DIR")?;
-    let dir = Path::new(&dir);
-    std::fs::create_dir_all(dir).ok()?;
-    let created = std::fs::metadata(dir).and_then(|m| m.created()).ok();
-    Some(store_id(dir, created))
+    match std::env::var_os("TYPEASSIST_DATA_DIR") {
+        Some(dir) => {
+            let dir = Path::new(&dir);
+            std::fs::create_dir_all(dir).ok()?;
+            let created = std::fs::metadata(dir).and_then(|m| m.created()).ok();
+            Some(store_id(dir, created))
+        }
+        None => debug_build_id(),
+    }
+}
+
+/// The debug build's own storage. `None` in a release build.
+fn debug_build_id() -> Option<[u8; 16]> {
+    cfg!(debug_assertions).then(|| store_id(Path::new("<debug build, no data folder>"), None))
 }
 
 #[cfg(test)]
@@ -81,6 +98,17 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
         assert_ne!(first, id(&d), "deleted and made again");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A developer's run (debug build) never shares the installed app's storage,
+    /// even without the valve; the installed (release) app keeps the default.
+    #[test]
+    fn a_debug_build_has_a_storage_of_its_own() {
+        assert_eq!(debug_build_id().is_some(), cfg!(debug_assertions));
+        let id = debug_build_id().expect("tests run as a debug build");
+        let t = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        assert_ne!(id, store_id(Path::new("/Users/x/.typeassist-sandbox"), Some(t)), "not a sandbox's");
+        assert_ne!(id, [0u8; 16]);
     }
 
     /// Every window gets it — a window left out would still share the old storage.

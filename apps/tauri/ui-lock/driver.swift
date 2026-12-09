@@ -786,6 +786,31 @@ func speedLock(_ plan: SpeedPlan) -> Never {
 }
 
 // ---- a replaced sandbox starts clean -----------------------------------------
+/// Does the bundle id's SHARED web storage (the one the installed app uses, and
+/// every run that is not given a storage of its own) hold the typing-speed
+/// switch? Read from a copy of the files, with sqlite3, read-only.
+func sharedStoreHoldsSpeedSwitch() -> Bool {
+    let root = NSHomeDirectory() + "/Library/WebKit/app.tencalmdigits.uilock/WebsiteData/Default"
+    let copy = FileManager.default.temporaryDirectory.appendingPathComponent("ui-lock-store-\(getpid())")
+    try? FileManager.default.removeItem(at: copy)
+    try? FileManager.default.createDirectory(at: copy, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: copy) }
+    guard let walk = FileManager.default.enumerator(atPath: root) else { return false }
+    for case let rel as String in walk where rel.contains("LocalStorage/localstorage.sqlite3") {
+        try? FileManager.default.copyItem(atPath: root + "/" + rel, toPath: copy.appendingPathComponent(rel.replacingOccurrences(of: "/", with: "_")).path)
+    }
+    let files = (try? FileManager.default.contentsOfDirectory(atPath: copy.path)) ?? []
+    for f in files where f.hasSuffix("localstorage.sqlite3") {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        p.arguments = ["-readonly", copy.appendingPathComponent(f).path, "select count(*) from ItemTable where key='ta.showSpeed'"]
+        let out = Pipe(); p.standardOutput = out; p.standardError = Pipe()
+        try? p.run(); p.waitUntilExit()
+        let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        if (Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) > 0 { return true }
+    }
+    return false
+}
+
 /// The typing-speed switch lives in the webview's own storage, which used to be
 /// shared by every run of the app. Here: turn it on; run again on the same folder
 /// (the choice stays); then replace the sandbox — delete the folder and make it
@@ -825,6 +850,9 @@ func cleanLock(carry: Bool) throws -> Never {
     a = try launch("2")
     guard let w2 = open(a) else { check(false, "the second run comes up"); a.quit(); exit(1) }
     check(state(w2) == true, "run again on the same folder: the choice stays on", "\(String(describing: state(w2)))")
+    // A run given its own storage must never write the shared one, which is the
+    // installed app's: nothing a test build does may reach it.
+    check(!sharedStoreHoldsSpeedSwitch(), "the switch was written to the sandbox's own storage, not the shared one the installed app uses")
     a.quit()
     // The sandbox is replaced.
     if carry {
