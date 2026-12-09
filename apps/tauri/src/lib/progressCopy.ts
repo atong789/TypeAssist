@@ -79,6 +79,31 @@ export const mapCopy = {
 // What sits beneath the keyboard. Each section is simply absent until its data is
 // meaningful (see progress_story.rs); there is no placeholder wording. The value
 // view is a rolling "last 28 days" and never says "this month".
+/** The opt-in speed numbers (Progress only, off unless the user turns them on).
+ *  Kept apart from `storyCopy`, whose wording test bans any mention of speed. */
+export const speedCopy = {
+  setting: {
+    label: "Show my typing speed",
+    note: "Adds your typing speed to Progress. It stays off unless you turn it on.",
+  },
+  finger: {
+    title: "Typing speed",
+    number: (n: number) => `about ${n} words a minute`,
+    what: "while you’re actively typing · last 7 days",
+    note: "Counted the standard way — five keystrokes to a word — and only while you’re typing, so long pauses are left out. It’s how fast you type when you’re typing, not your pace over a whole sitting.",
+  },
+};
+
+/** What Jordan saved you: always on, not tied to the speed switch (it is what
+ *  Jordan did, not how fast you type). Minutes only; no words-a-minute number. */
+export const savedCopy = {
+  title: "What Jordan saved you",
+  label: "an estimate · last 7 days",
+  line: (minutes: number) =>
+    `About ${minutes} ${minutes === 1 ? "minute" : "minutes"} of backspacing and retyping.`,
+  note: "Built only from the fixes I made in the last 7 days, at your own typing rate. It leaves out the time you’d spend noticing a slip and going back to it, so it reads low.",
+};
+
 export const storyCopy = {
   words: {
     title: "Your most-slipped words",
@@ -107,7 +132,7 @@ export const storyCopy = {
     taken: "Taken",
     takenNote: "offers you accepted",
     retyped: "Retyped",
-    retypedNote: "offers you typed yourself after seeing them",
+    retypedNote: "you fixed it yourself after seeing Jordan’s offer",
     answered: (n: number) => `${n.toLocaleString()} offers taken or retyped in the last 28 days`,
     footer:
       "Counted from the offers I showed you in the last 28 days. Retyped can read low.",

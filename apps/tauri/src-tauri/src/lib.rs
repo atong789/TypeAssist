@@ -23,11 +23,13 @@ mod os_dictionary;
 mod privacy_lock;
 mod consent_lock;
 mod progress_glance;
+mod finger_speed;
 mod progress_story;
 mod progress_reads;
 mod teach;
 mod resolution_diary;
 mod rhythm_store;
+mod sandbox_store;
 mod stats_import;
 #[cfg(test)]
 mod timing_lock;
@@ -1355,6 +1357,28 @@ async fn read_progress_story(app: AppHandle) -> Result<progress_story::Story, St
     progress_story::read(&dir, &engine::local_today())
 }
 
+/// Tauri command: the opt-in typing speed (last 7 days, words a minute while the
+/// user is actively typing). `None` until there are enough keystrokes. The screen
+/// calls this only while "Show my typing speed" is on, so with it off no
+/// words-a-minute number is even worked out. Read-only.
+#[tauri::command]
+async fn read_typing_speed(app: AppHandle) -> Result<Option<finger_speed::Finger>, String> {
+    flush_for_command(engine_sender(&app)).await;
+    let dir = typeassist_data_dir().ok_or("no data directory (HOME unset)".to_string())?;
+    finger_speed::read_finger(&dir, &engine::local_today())
+}
+
+/// Tauri command: "What Jordan saved you" — minutes of backspacing and retyping
+/// the fixes Jordan made in the last 7 days would have cost at the user's own
+/// typing rate. Always on (not behind the speed switch); `None` until its own
+/// data is meaningful. Never carries a words-a-minute number. Read-only.
+#[tauri::command]
+async fn read_time_saved(app: AppHandle) -> Result<Option<finger_speed::Saved>, String> {
+    flush_for_command(engine_sender(&app)).await;
+    let dir = typeassist_data_dir().ok_or("no data directory (HOME unset)".to_string())?;
+    finger_speed::read_saved(&dir, &engine::local_today(), engine::local_date)
+}
+
 /// Tauri command: read `~/.typeassist/progress_snapshots.json` straight off
 /// disk for the Statistics tab — the accumulated daily history (oldest→newest),
 /// each day's words/slips/coord/precis. The engine flushes today's row live
@@ -1572,6 +1596,20 @@ pub fn run() {
         ))
         .init();
 
+    // A run on a scratch data folder (the sandbox valve) gets web storage of its
+    // own, so a setting left on elsewhere can't carry into it. Normal runs: none.
+    // (Tauri ignores a storage id written in the window config, so in that case
+    // the config windows are held back and built in `setup` with the id.)
+    let mut context = tauri::generate_context!();
+    let sandbox_store = sandbox_store::for_env();
+    let mut sandbox_windows = Vec::new();
+    if let Some(id) = sandbox_store {
+        tracing::info!("SANDBOX_STORE id={}", id.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        for w in context.config_mut().app.windows.iter_mut().filter(|w| w.create) {
+            w.create = false;
+            sandbox_windows.push(w.clone());
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
@@ -1607,6 +1645,8 @@ pub fn run() {
             read_progress_stats,
             read_progress_glance,
             read_progress_story,
+            read_typing_speed,
+            read_time_saved,
             read_key_scores,
             create_backup,
             restore_preview,
@@ -1679,7 +1719,14 @@ pub fn run() {
             }
             _ => {}
         })
-        .setup(|app| {
+        .setup(move |app| {
+            if let Some(id) = sandbox_store {
+                for cfg in &sandbox_windows {
+                    tauri::WebviewWindowBuilder::from_config(app.handle(), cfg)?
+                        .data_store_identifier(id)
+                        .build()?;
+                }
+            }
             // No Dock icon — TypeAssist is a quiet menu-bar companion. Must run
             // before any window would otherwise activate the app in the Dock.
             #[cfg(target_os = "macos")]
@@ -1787,7 +1834,7 @@ pub fn run() {
             tracing::info!("LOGIN_ITEM default outcome={outcome:?}");
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             // Re-assert the accessory (no-Dock) policy once Tauri has finished

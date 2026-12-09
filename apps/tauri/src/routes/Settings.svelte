@@ -25,6 +25,8 @@
     type RestoreSummary,
   } from "../lib/dataActions";
   import { resolveVariant, loadSpellingPref } from "../lib/locale";
+  import { showSpeed } from "../lib/previewSettings";
+  import { speedCopy } from "../lib/progressCopy";
 
   // ---- Language — the active English spelling, resolved from the system
   // locale (or an override in lib/locale). Read-only by design: no picker
@@ -297,6 +299,27 @@
       aria-label="Open at login"
       disabled={!loginItem.available || loginItemBusy}
       on:click={toggleLoginItem}
+    >
+      <span class="knob" aria-hidden="true"></span>
+    </button>
+  </div>
+</section>
+
+<!-- Show my typing speed — off unless turned on; adds the speed numbers to the
+     app's Progress screen and nothing else. -->
+<section class="group">
+  <div class="row">
+    <div class="row-text">
+      <div class="row-title">{speedCopy.setting.label}</div>
+      <p class="row-desc">{speedCopy.setting.note}</p>
+    </div>
+    <button
+      class="switch"
+      class:on={$showSpeed}
+      role="switch"
+      aria-checked={$showSpeed}
+      aria-label={speedCopy.setting.label}
+      on:click={() => showSpeed.update((v) => !v)}
     >
       <span class="knob" aria-hidden="true"></span>
     </button>
