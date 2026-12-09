@@ -263,7 +263,18 @@ mod tests {
     /// The dropdown's words: no grading, no pressure, nothing from later sub-builds.
     #[test]
     fn the_glance_copy_never_grades() {
-        let copy = include_str!("../../src/lib/progressCopy.ts").to_lowercase();
+        let all = include_str!("../../src/lib/progressCopy.ts");
+        // The opt-in speed words live in their own block, used by the app's
+        // Progress screen only; the dropdown must never reach for them.
+        let (from, to) = (
+            all.find("/** The opt-in speed numbers").expect("the speed copy"),
+            all.find("export const storyCopy").expect("the story copy"),
+        );
+        let copy = format!("{}{}", &all[..from], &all[to..]).to_lowercase();
+        let panel = include_str!("../../src/routes/ProgressPanel.svelte").to_lowercase();
+        for never in ["speedcopy", "savedcopy", "showspeed", "read_typing_speed", "read_time_saved", "words a minute"] {
+            assert!(!panel.contains(never), "the dropdown reaches for {never:?}");
+        }
         let code: String = copy
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))

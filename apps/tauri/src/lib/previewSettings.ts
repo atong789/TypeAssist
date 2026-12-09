@@ -35,6 +35,10 @@ function persisted<T>(key: string, fallback: T): Writable<T> {
 
 export const userName = persisted<string>("ta.userName", "");
 
+/** "Show my typing speed": off unless the user turns it on in Settings. Settings
+ *  and Progress share one window, so this one store is the whole preference. */
+export const showSpeed = persisted<boolean>("ta.showSpeed", false);
+
 // DEV-ONLY override for Today's data-driven state, so a Mac with lots of real
 // data can still preview the empty / welcome screen without touching that data.
 // "auto" = follow real data (the only value a release ever sees — Today reads

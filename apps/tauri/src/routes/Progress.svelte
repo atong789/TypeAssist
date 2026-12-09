@@ -18,8 +18,8 @@
   import { invoke } from "@tauri-apps/api/core";
   import CorrectionPair from "../lib/CorrectionPair.svelte";
   import { listen } from "@tauri-apps/api/event";
-  import { devProgressState } from "../lib/previewSettings";
-  import { mapCopy, progressCopy, storyCopy } from "../lib/progressCopy";
+  import { devProgressState, showSpeed } from "../lib/previewSettings";
+  import { mapCopy, progressCopy, savedCopy, speedCopy, storyCopy } from "../lib/progressCopy";
   import RecoveryChart from "../lib/RecoveryChart.svelte";
   import PlateView from "../lib/PlateView.svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -392,7 +392,34 @@
     };
   });
 
+  // The opt-in typing speed: read only while "Show my typing speed" is on, so
+  // with it off no words-a-minute number is even worked out. Absent until meaningful.
+  type Finger = { wpm: number; keystrokes: number } | null;
+  let finger: Finger = null;
+  function loadSpeed() {
+    if (!$showSpeed) {
+      finger = null;
+      return;
+    }
+    invoke<Finger>("read_typing_speed")
+      .then((v) => (finger = $showSpeed ? v : null))
+      .catch(() => (finger = null));
+  }
+  $: if ($showSpeed) loadSpeed();
+  else finger = null;
+
+  // What Jordan saved you: always read (what Jordan did, not how fast you type),
+  // absent until its own data is meaningful.
+  let saved: { minutes: number; fixes: number } | null = null;
+  function loadSaved() {
+    invoke<{ minutes: number; fixes: number } | null>("read_time_saved")
+      .then((v) => (saved = v))
+      .catch(() => (saved = null));
+  }
+
   function load() {
+    loadSpeed();
+    loadSaved();
     invoke<KeyScore[]>("read_key_scores")
       .then((k) => (keyScores = k ?? []))
       .catch(() => {
@@ -660,20 +687,6 @@
   </section>
 {/if}
 
-{#if noticing.length > 0}
-  <section class="story" aria-label={storyCopy.noticing.title} use:watchNoticing>
-    <h2 class="story-title">{storyCopy.noticing.title}</h2>
-    <ul class="noticing">
-      {#each noticing as n (n.rule)}
-        <li>
-          {#if newRules.has(n.rule)}<span class="chip">new</span>{/if}
-          {n.text}
-        </li>
-      {/each}
-    </ul>
-  </section>
-{/if}
-
 {#if story?.trend}
   <section class="story" aria-label={storyCopy.recovery.title}>
     <h2 class="story-title">{storyCopy.recovery.title}</h2>
@@ -691,6 +704,20 @@
   </section>
 {/if}
 
+{#if noticing.length > 0}
+  <section class="story" aria-label={storyCopy.noticing.title} use:watchNoticing>
+    <h2 class="story-title">{storyCopy.noticing.title}</h2>
+    <ul class="noticing">
+      {#each noticing as n (n.rule)}
+        <li>
+          {#if newRules.has(n.rule)}<span class="chip">new</span>{/if}
+          {n.text}
+        </li>
+      {/each}
+    </ul>
+  </section>
+{/if}
+
 {#if story?.plate}
   <section class="story" aria-label={storyCopy.plate.title}>
     <div class="story-head">
@@ -699,6 +726,31 @@
     </div>
     <PlateView plate={story.plate} />
     <p class="story-note">{storyCopy.plate.footer}</p>
+  </section>
+{/if}
+
+{#if saved}
+  <!-- Always on: what Jordan did, so it is not behind the speed switch. Minutes
+       only. The 7-day group, after the 28-day group. -->
+  <section class="story saved" aria-label={savedCopy.title}>
+    <div class="story-head">
+      <h2 class="story-title">{savedCopy.title}</h2>
+      <span class="story-window">{savedCopy.label}</span>
+    </div>
+    <p class="saved-line">{savedCopy.line(saved.minutes)}</p>
+    <p class="story-note">{savedCopy.note}</p>
+  </section>
+{/if}
+
+{#if $showSpeed && finger}
+  <!-- Opt-in. Last: the only words-a-minute number on the screen. -->
+  <section class="story speed" aria-label={speedCopy.finger.title}>
+    <h2 class="story-title">{speedCopy.finger.title}</h2>
+    <p class="speed-num">
+      <span class="speed-n">{speedCopy.finger.number(finger.wpm)}</span>
+      <span class="speed-what">{speedCopy.finger.what}</span>
+    </p>
+    <p class="story-note">{speedCopy.finger.note}</p>
   </section>
 {/if}
 
@@ -736,6 +788,31 @@
     font-size: 0.88rem;
     line-height: 1.5;
     color: var(--text-secondary);
+  }
+  .story.speed {
+    margin-top: 1rem;
+  }
+  .speed-num {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+  }
+  .speed-n {
+    font-size: 0.9rem;
+    font-weight: 600;
+  }
+  .speed-what {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+  }
+  .story.saved {
+    margin-top: 1.4rem;
+  }
+  .saved-line {
+    margin: 0.4rem 0 0;
+    font-size: 0.9rem;
+    font-weight: 600;
   }
   .story-note {
     margin: 0.6rem 0 0;

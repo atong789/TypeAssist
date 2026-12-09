@@ -146,6 +146,38 @@ final class App {
     }
 }
 
+// ---- the speed numbers -------------------------------------------------------
+/// Each pass: which made-up data it runs on, whether it turns "Show my typing
+/// speed" on, the typing speed (words a minute) that must then show — `nil` when it
+/// must not — and the minutes "What Jordan saved you" must say — `nil` when that
+/// block must be absent. Time saved is always on, so it is checked with the switch
+/// still off. The `s_sp_*` passes expect the wrong thing for their data, so they
+/// must come out RED.
+struct SpeedPlan { let data: String; let turnOn: Bool; let wpm: Int?; let saved: Int? }
+let speedPlan: [String: SpeedPlan] = [
+    "speed_off":    SpeedPlan(data: "rec", turnOn: false, wpm: nil, saved: 8),
+    "speed_on":     SpeedPlan(data: "rec", turnOn: true, wpm: 48, saved: 8),
+    "speed_hard":   SpeedPlan(data: "hard", turnOn: true, wpm: 60, saved: 6),
+    "speed_fluent": SpeedPlan(data: "fluent", turnOn: true, wpm: 48, saved: 1),
+    "speed_fixes":  SpeedPlan(data: "fixes", turnOn: true, wpm: 48, saved: nil),
+    "speed_diary":  SpeedPlan(data: "late", turnOn: true, wpm: 48, saved: nil),
+    "speed_thin":   SpeedPlan(data: "thin", turnOn: true, wpm: nil, saved: nil),
+    "speed_bar":    SpeedPlan(data: "bar", turnOn: true, wpm: 48, saved: nil),
+    "speed_tiny":   SpeedPlan(data: "tiny", turnOn: true, wpm: 120, saved: nil),
+    "speed_day1":   SpeedPlan(data: "day1", turnOn: true, wpm: nil, saved: nil),
+    "s_sp_off":     SpeedPlan(data: "rec", turnOn: true, wpm: nil, saved: 8),
+    "s_sp_savedoff": SpeedPlan(data: "rec", turnOn: false, wpm: nil, saved: nil),
+    "s_sp_fluent":  SpeedPlan(data: "fluent", turnOn: true, wpm: 48, saved: nil),
+    "s_sp_thin":    SpeedPlan(data: "thin", turnOn: true, wpm: 48, saved: 8),
+    "s_sp_fixes":   SpeedPlan(data: "fixes", turnOn: true, wpm: 48, saved: 8),
+    "s_sp_diary":   SpeedPlan(data: "late", turnOn: true, wpm: 48, saved: 8),
+    "s_sp_const":   SpeedPlan(data: "hard", turnOn: true, wpm: 48, saved: 8),
+    "s_sp_shows":   SpeedPlan(data: "rec", turnOn: true, wpm: nil, saved: nil),
+    "s_sp_hidden":  SpeedPlan(data: "bar", turnOn: true, wpm: nil, saved: nil),
+    "s_sp_tiny":    SpeedPlan(data: "tiny", turnOn: true, wpm: 120, saved: 1),
+    "s_sp_day1":    SpeedPlan(data: "day1", turnOn: true, wpm: 48, saved: 8),
+]
+
 // ---- made-up data ----------------------------------------------------------
 /// Numbers chosen so each one on screen can only have come from here.
 func writeFixture(_ dir: URL, broken: String) throws {
@@ -200,7 +232,7 @@ func writeFixture(_ dir: URL, broken: String) throws {
     days.append(row(14, 500, 200, 200))
     // The sections beneath the keyboard. Every other pass has none of this: a
     // fortnight of rows and no offer counts, so those sections must be absent.
-    let storyModes = ["story", "storyprobe", "quiet", "q_over", "s_trend", "s_plate", "s_noticing", "s_words", "s_drill"]
+    let storyModes = ["story", "storyprobe", "quiet", "q_over", "s_trend", "s_plate", "s_noticing", "s_words", "s_drill"] + Array(speedPlan.keys)
     if storyModes.contains(broken) {
         // Weeks of typing to look back on: 17 full weeks, or 6 where the span is too short.
         let back = ["quiet", "s_trend"].contains(broken) ? 45 : 119
@@ -212,6 +244,36 @@ func writeFixture(_ dir: URL, broken: String) throws {
             let i = days.firstIndex { ($0["date"] as? String) == day(b) }!
             days[i]["bubbles_shown"] = shown; days[i]["accepted"] = taken; days[i]["self_matched"] = retyped
         }
+    }
+    if let sp = speedPlan[broken] {
+        // 4,650 keystrokes a day over seven days; the week's 6,501 words are in the
+        // snapshots above. A 250 ms gap is 48 words a minute; 200 ms is 60.
+        var rdays: [[String: Any]] = []
+        for b in 0...6 where sp.data != "day1" {
+            var n = 4650
+            if sp.data == "thin" { n = b == 6 ? 289 : 285 }       // 1,999 in all, one under the bar
+            if sp.data == "bar" { n = b == 6 ? 290 : 285 }        // 2,000 in all, exactly the bar
+            let sum = sp.data == "hard" ? n * 200 : sp.data == "tiny" ? n * 100 : n * 250
+            let zero: [String: Any] = ["n": 0, "sum_ms": 0, "sq_ms": 0]
+            let gap: [String: Any] = ["n": n, "sum_ms": sum, "sq_ms": 0]
+            rdays.append(["date": day(b), "keys": ["a": ["hold": zero, "gap": gap]], "words": [String: Any]()])
+        }
+        // Day one has no typing rhythm file and no progress note at all.
+        if sp.data != "day1" { try put("typing_rhythm.json", ["version": 1, "days": rdays.reversed() as [[String: Any]]]) }
+        // The progress note: collecting since a month ago (three days ago in the
+        // "late" pass, which leaves the window's early days uncovered), and the
+        // fixes Jordan made, spread over the window.
+        let since = ms - (sp.data == "late" ? 3 : 30) * 86_400_000
+        if sp.data != "day1" { try String(since).write(to: dir.appendingPathComponent("resolution_diary.on"), atomically: true, encoding: .utf8) }
+        let fixes = sp.data == "day1" ? 0 : sp.data == "fluent" ? 48 : sp.data == "tiny" ? 20 : (sp.data == "fixes" || sp.data == "bar") ? 19 : 320
+        let spread = sp.data == "late" ? 3 : 6
+        var lines = ""
+        for i in 0..<fixes {
+            let row: [String: Any] = ["v": 1, "id": "feedface-\(String(i, radix: 16))-0", "ts": ms - (i % spread) * 86_400_000 - 3_600_000 - i * 1000,
+                                      "dev": "feedfacefeedface", "typed": "teh", "target": "the", "outcome": "taken"]
+            lines += String(data: try JSONSerialization.data(withJSONObject: row), encoding: .utf8)! + "\n"
+        }
+        if sp.data != "day1" { try lines.write(to: dir.appendingPathComponent("resolution_diary.jsonl"), atomically: true, encoding: .utf8) }
     }
     try put("progress_snapshots.json", ["version": 1, "days": days.reversed() as [[String: Any]]])
 
@@ -230,7 +292,7 @@ func writeFixture(_ dir: URL, broken: String) throws {
     if ["insight", "sentence", "seenfirst", "unshown", "longest"].contains(broken) {
         try put("allow_list.json", ["version": 1, "correction_enabled": true, "patterns": [String]()])
     }
-    if ["insight", "sentence", "seenfirst", "unshown", "noisy", "story", "storyprobe", "q_over", "s_drill", "s_trend", "s_plate", "s_words"].contains(broken) {
+    if ["insight", "sentence", "seenfirst", "unshown", "noisy", "story", "storyprobe", "q_over", "s_drill", "s_trend", "s_plate", "s_words"].contains(broken) || speedPlan[broken] != nil {
         let extra = broken == "sentence" ? 1 : 0
         try ledger([:], ["words": 4000, "slips": 120 + extra, "coord": 5, "precis": 115 + extra])
         // As if both had been marked before ever being on screen, or the second
@@ -473,8 +535,8 @@ func storyLock() -> Never {
 
     // The story pass: every section present, in order.
     check(has(wordsT) && has(noticeT) && has(recoverT) && has(plateT), "all four sections are present", screenText(main))
-    let ys = [wordsT, noticeT, recoverT, plateT].map { at($0)?.minY }
-    check(ys.allSatisfy { $0 != nil } && zip(ys, ys.dropFirst()).allSatisfy { $0! < $1! }, "...in order: words, noticing, recovery, plate", "\(ys)")
+    let ys = [wordsT, recoverT, noticeT, plateT].map { at($0)?.minY }
+    check(ys.allSatisfy { $0 != nil } && zip(ys, ys.dropFirst()).allSatisfy { $0! < $1! }, "...in order: words, recovery, noticing (28 days), plate (28 days)", "\(ys)")
     let board = keys.compactMap { frame($0.element) }.reduce(CGRect.null) { $0.union($1) }
     check(ys[0].map { $0 > board.maxY } == true, "...all beneath the keyboard", "\(String(describing: ys[0])) vs \(board.maxY)")
     check(lacks("this month") && lacks("Ignored"), "nothing says “this month”")
@@ -520,6 +582,7 @@ func storyLock() -> Never {
     check(has("last 28 days"), "the plate is labelled last 28 days", screenText(main))
     check(has("Taken70") && has("Retyped28"), "Taken 70 and Retyped 28", screenText(main))
     check(lacks("Left as typed") && lacks("stayed as you typed") && lacks("offers shown"), "...and no “Left as typed”, no offers-shown total", screenText(main))
+    check(has("you fixed it yourself after seeing Jordan’s offer") && lacks("typed yourself after seeing them"), "Retyped says “you fixed it yourself after seeing Jordan’s offer”", screenText(main))
     check(has("98 offers taken or retyped in the last 28 days"), "...the headline is Taken + Retyped: 98, over the last 28 days", screenText(main))
     check(has("Counted from the offers I showed you in the last 28 days. Retyped can read low.") && lacks("you may not have noticed"), "...and the footer says so too", screenText(main))
 
@@ -613,6 +676,186 @@ func storyLock() -> Never {
     print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))")
     finish(failures == 0 ? 0 : 1)
 }
+
+/// The 7-day group of the app's Progress screen. "What Jordan saved you" (minutes,
+/// always on) shows with the speed switch OFF; "Typing speed" (words a minute) is
+/// off by default and, once on, is the only words-a-minute number on the screen.
+func speedLock(_ plan: SpeedPlan) -> Never {
+    guard app.menu("Open TenCalmDigits"), let opened = until(8, { app.window(width: 760...800) }) else {
+        check(false, "Open TenCalmDigits opens the app window"); finish(1)
+    }
+    let main = opened
+    AXUIElementPerformAction(main, kAXRaiseAction as CFString)
+    wait(1)
+    func all() -> String { packed(screenText(main)) }
+    func has(_ s: String) -> Bool { until(4, { all().lowercased().contains(packed(s).lowercased()) ? true : nil }) != nil }
+    func lacks(_ s: String) -> Bool { wait(0.6); return !all().lowercased().contains(packed(s).lowercased()) }
+    func at(_ s: String) -> CGRect? { find(main, where: { $0 == s || $0.hasPrefix(s) }).flatMap { frame($0.element) } }
+    func go(_ tab: String) {
+        if let t = until(6, { find(main, role: kAXRadioButtonRole, where: { $0 == tab }) }) { _ = app.press(t) }
+        wait(1.2)
+    }
+    func onProgress() {
+        go("Progress"); _ = until(10, { find(main, role: kAXCheckBoxRole, where: { $0.hasPrefix("q — ") }) }); wait(1.5)
+    }
+    // What only the typing speed says. Settings' own switch and description say
+    // "typing speed", so there that title is not a sign.
+    let typingTokens = ["words a minute", "while you’re actively typing", "Counted the standard way", "Typing speed"]
+    func noTyping(_ where_: String, settings: Bool = false) {
+        let found = typingTokens.filter { !(settings && $0 == "Typing speed") }.filter { all().lowercased().contains(packed($0).lowercased()) }
+        check(found.isEmpty, "\(where_): no typing speed, no words-a-minute number", "\(found) in \(screenText(main))")
+    }
+    /// The words-a-minute numbers on the whole screen, each distinct one once.
+    func wpmNumbers() -> Set<String> {
+        let text = screenText(main)
+        let re = try! NSRegularExpression(pattern: "(\\d+) words a minute")
+        return Set(re.matches(in: text, range: NSRange(text.startIndex..., in: text)).map { String(text[Range($0.range(at: 1), in: text)!]) })
+    }
+    func switchNode() -> Node? {
+        nodes(main).first { $0.texts.contains("Show my typing speed") && [kAXCheckBoxRole, "AXSwitch", kAXButtonRole, "AXToggle"].contains($0.role) }
+    }
+    func switchOn() -> Bool? {
+        guard let n = switchNode() else { return nil }
+        return (attr(n.element, kAXValueAttribute) as? NSNumber).map { $0.intValue == 1 }
+    }
+    let savedT = "What Jordan saved you", typingT = "Typing speed"
+    let wordsT = "Your most-slipped words", recoverT = "Your recovery", noticeT = "What I’m noticing", plateT = "What I’ve taken off your plate"
+    /// "What Jordan saved you": minutes only, labelled an estimate for the last 7 days.
+    func checkSaved(_ minutes: Int?, _ when: String) {
+        if let m = minutes {
+            let line = "About \(m) \(m == 1 ? "minute" : "minutes") of backspacing and retyping."
+            check(has(savedT) && has(line), "\(when): “What Jordan saved you — \(line)”", screenText(main))
+            check(has("An estimate · last 7 days") && has("Built only from the fixes I made in the last 7 days, at your own typing rate. It leaves out the time you’d spend noticing a slip and going back to it, so it reads low."),
+                  "...labelled an estimate, last 7 days, with what it leaves out", screenText(main))
+            check(lacks("About 0 minute") && lacks("With Jordan"), "...never “about 0”, and no with/without pair", screenText(main))
+        } else {
+            for t in [savedT, "of backspacing and retyping", "With Jordan"] {
+                check(lacks(t), "\(when): no “\(t)”", screenText(main))
+            }
+            let said = all().lowercased()
+            let found = ["not enough", "coming soon", "will appear", "no data", "nothing yet"].filter { said.contains(packed($0)) }
+            check(found.isEmpty, "...and no placeholder in its place", "\(found)")
+        }
+    }
+
+    // Off by default: no typing speed on Today, Progress or Settings.
+    noTyping("Today, by default")
+    onProgress()
+    check(has(wordsT) && has(plateT), "Progress is up, with its sections", screenText(main))
+    noTyping("Progress, by default")
+    // ...but what Jordan saved you is not behind the switch.
+    checkSaved(plan.saved, "with the speed switch OFF")
+    check(wpmNumbers().isEmpty, "...and with the switch off there is no words-a-minute number at all", "\(wpmNumbers())")
+    go("Settings")
+    check(has("Show my typing speed"), "Settings has “Show my typing speed”", screenText(main))
+    check(switchOn() == false, "...and it is off by default", "\(String(describing: switchOn()))")
+    noTyping("Settings, by default", settings: true)
+
+    if plan.turnOn {
+        if let n = switchNode() { _ = app.press(n) } else { check(false, "the switch can be pressed", screenText(main)) }
+        check(until(4, { switchOn() == true ? true : nil }) != nil, "pressing it turns it on", "\(String(describing: switchOn()))")
+    }
+    onProgress()
+    checkSaved(plan.saved, "with the speed switch \(plan.turnOn ? "on" : "off")")
+    if let w = plan.wpm {
+        check(has(typingT) && has("about \(w) words a minute"), "the typing speed is the real computed \(w)", screenText(main))
+        check(has("while you’re actively typing · last 7 days"), "...labelled while you’re actively typing, last 7 days", screenText(main))
+        check(has("Counted the standard way — five keystrokes to a word — and only while you’re typing, so long pauses are left out. It’s how fast you type when you’re typing, not your pace over a whole sitting."),
+              "...with the how-it's-counted note", screenText(main))
+        check(wpmNumbers() == [String(w)], "...and it is the ONLY words-a-minute number on the screen", "\(wpmNumbers())")
+        let keys = "qwertyuiopasdfghjklzxcvbnm".compactMap { ch in find(main, role: kAXCheckBoxRole, where: { $0.hasPrefix("\(ch) — ") }) }
+        let board = keys.compactMap { frame($0.element) }.reduce(CGRect.null) { $0.union($1) }
+        let accuracy = find(main, role: kAXStaticTextRole, where: { $0.hasSuffix("words with no corrected slip · last 7 days") }).flatMap { frame($0.element) }
+        let title = at(typingT)
+        check(accuracy != nil && title != nil && accuracy!.minY < title!.minY, "the typing speed sits below the accuracy", "\(String(describing: accuracy)) \(String(describing: title))")
+        check(title != nil && title!.minY > board.maxY, "...and not under the keyboard", "\(String(describing: title)) keyboard \(board)")
+    } else {
+        noTyping("the typing speed is off or below its bar")
+        check(wpmNumbers().isEmpty, "...so there is no words-a-minute number", "\(wpmNumbers())")
+        let said = all().lowercased()
+        let found = ["not enough", "coming soon", "will appear", "no data", "nothing yet"].filter { said.contains(packed($0)) }
+        check(found.isEmpty, "...and no placeholder in its place", "\(found)")
+    }
+    // The groups, in order: 28-day (noticing, plate) then 7-day (saved, typing speed).
+    let ys = [wordsT, recoverT, noticeT, plateT, plan.saved != nil ? savedT : nil, plan.wpm != nil ? typingT : nil]
+        .compactMap { $0 }.map { (name: $0, y: at($0)?.minY) }
+    check(ys.allSatisfy { $0.y != nil } && zip(ys, ys.dropFirst()).allSatisfy { $0.y! < $1.y! },
+          "the sections run: \(ys.map { $0.name }.joined(separator: " → "))", "\(ys)")
+    print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))")
+    finish(failures == 0 ? 0 : 1)
+}
+
+// ---- a replaced sandbox starts clean -----------------------------------------
+/// The typing-speed switch lives in the webview's own storage, which used to be
+/// shared by every run of the app. Here: turn it on; run again on the same folder
+/// (the choice stays); then replace the sandbox — delete the folder and make it
+/// again, the way a fresh copy is made — and it must read OFF. `carry` keeps the
+/// folder and only swaps its files in place, so the storage is carried over and
+/// the lock must see the ON that should have been cleared (RED).
+func cleanLock(carry: Bool) throws -> Never {
+    func open(_ a: App) -> AXUIElement? {
+        guard until(20, { a.logText.contains("capture health -> Live") ? true : nil }) != nil,
+              !a.logText.contains(NSHomeDirectory() + "/.typeassist/") else { return nil }
+        a.askForAccessibility()
+        guard a.menu("Open TenCalmDigits"), let w = until(8, { a.window(width: 760...800) }) else { return nil }
+        AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+        wait(1)
+        if let t = until(6, { find(w, role: kAXRadioButtonRole, where: { $0 == "Settings" }) }) { _ = a.press(t) }
+        wait(1.2)
+        return w
+    }
+    func switchNode(_ w: AXUIElement) -> Node? {
+        nodes(w).first { $0.texts.contains("Show my typing speed") && [kAXCheckBoxRole, "AXSwitch", kAXButtonRole, "AXToggle"].contains($0.role) }
+    }
+    func state(_ w: AXUIElement) -> Bool? {
+        guard let n = until(6, { switchNode(w) }) else { return nil }
+        return (attr(n.element, kAXValueAttribute) as? NSNumber).map { $0.intValue == 1 }
+    }
+    app.quit()
+    func launch(_ n: String) throws -> App { try App(binary: binary, dataDir: dataDir.path, log: work.appendingPathComponent("app-\(mode)-\(n).log")) }
+    // First run: the default, then turn it on.
+    var a = try launch("1")
+    guard let w1 = open(a) else { check(false, "the first run comes up"); a.quit(); exit(1) }
+    check(state(w1) == false, "a new sandbox starts with the switch off", "\(String(describing: state(w1)))")
+    if let n = switchNode(w1) { _ = app.press(n) }
+    check(until(4, { state(w1) == true ? true : nil }) != nil, "pressing it turns it on")
+    wait(5)   // let the web view write its storage before the app is stopped
+    a.quit()
+    // Same folder again: the user's own choice persists.
+    a = try launch("2")
+    guard let w2 = open(a) else { check(false, "the second run comes up"); a.quit(); exit(1) }
+    check(state(w2) == true, "run again on the same folder: the choice stays on", "\(String(describing: state(w2)))")
+    a.quit()
+    // The sandbox is replaced.
+    if carry {
+        for f in (try? FileManager.default.contentsOfDirectory(atPath: dataDir.path)) ?? [] {
+            try? FileManager.default.removeItem(at: dataDir.appendingPathComponent(f))
+        }
+    } else {
+        try? FileManager.default.removeItem(at: dataDir)
+    }
+    wait(1.5)
+    try writeFixture(dataDir, broken: "speed_off")
+    a = try launch("3")
+    guard let w3 = open(a) else { check(false, "the replaced sandbox comes up"); a.quit(); exit(1) }
+    let ids = (1...3).map { n -> String in
+        let t = (try? String(contentsOf: work.appendingPathComponent("app-\(mode)-\(n).log"), encoding: .utf8)) ?? ""
+        return t.components(separatedBy: "\n").first { $0.contains("SANDBOX_STORE") }.map { String($0.suffix(34)) } ?? "none"
+    }
+    check(state(w3) == false, "a replaced sandbox starts with the switch off", "\(String(describing: state(w3))) storage ids \(ids)")
+    go3: do {
+        // And nothing speed-like is on its Progress screen.
+        if let t = until(6, { find(w3, role: kAXRadioButtonRole, where: { $0 == "Progress" }) }) { _ = a.press(t) }
+        wait(2)
+        let said = packed(screenText(w3)).lowercased()
+        check(!said.contains("words a minute"), "...and Progress shows no speed", screenText(w3))
+    }
+    a.quit()
+    print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))")
+    exit(failures == 0 ? 0 : 1)
+}
+if mode == "clean" || mode == "s_carry" { try cleanLock(carry: mode == "s_carry") }
+if let plan = speedPlan[mode] { speedLock(plan) }
 if mode == "quiet" || mode == "q_over" || mode.hasPrefix("story") || mode.hasPrefix("s_") { storyLock() }
 
 // -- the dropdown ------------------------------------------------------------

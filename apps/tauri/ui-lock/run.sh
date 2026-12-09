@@ -39,12 +39,17 @@ swiftc -O "$here/driver.swift" -o "$work/driver" || exit 2
 [ "$(nm "$helper" 2>/dev/null | grep -c AcceptGuard)" = 0 ] || { echo "the real helper is still in the copy"; exit 2; }
 [ $mode = build ] && { echo "built; nothing opened"; exit 0; }
 
-pass() { "$work/driver" "$copy/Contents/MacOS/typeassist-app" "$work" "$1"; }
+# Every pass starts with fresh web storage, so a setting one pass turned on (the
+# typing-speed switch) can't leak into the next.
+pass() {
+    rm -rf "$HOME/Library/WebKit/$id" "$HOME/Library/Caches/$id" 2>/dev/null
+    "$work/driver" "$copy/Contents/MacOS/typeassist-app" "$work" "$1"
+}
 say "U I lock starting. Hands off." &
 case $mode in
     green)
         status=0
-        for fixture in green steady insight longest story quiet; do
+        for fixture in green steady insight longest story quiet speed_off speed_on speed_hard speed_fluent speed_fixes speed_diary speed_thin speed_bar speed_tiny speed_day1 clean; do
             case $fixture in
                 green) name='a clearly better week, no insight' ;;
                 steady) name='two alike weeks, no insight' ;;
@@ -52,6 +57,17 @@ case $mode in
                 longest) name='the longest sentence' ;;
                 story) name='every section beneath the keyboard' ;;
                 quiet) name='every section just under its bar' ;;
+                speed_off) name='typing speed off by default: time saved still shows' ;;
+                speed_on) name='typing speed on: time saved and the one words-a-minute number' ;;
+                speed_hard) name='typing speed on: a different rate, different numbers' ;;
+                speed_fluent) name='typing speed on: fluent, so about 1 minute saved' ;;
+                speed_fixes) name='typing speed on: 19 fixes, so no time saved' ;;
+                speed_diary) name='typing speed on: progress note too new, so no time saved' ;;
+                speed_thin) name='typing speed on: 1,999 keystrokes, so nothing' ;;
+                speed_bar) name='typing speed on: exactly 2,000 keystrokes, so finger speed' ;;
+                speed_tiny) name='typing speed on: 20 fixes worth under a minute, so no time saved' ;;
+                speed_day1) name='typing speed on, day one: no data, switch still there' ;;
+                clean) name='a replaced sandbox starts clean: switch off again' ;;
             esac
             echo "===== pass: $name"
             pass $fixture || status=1
@@ -60,7 +76,7 @@ case $mode in
     one) pass "$one"; status=$? ;;
     sabotage)
         status=0
-        for broken in words window claim recent pattern sentence seenfirst unshown noisy s_trend s_plate s_noticing s_words s_drill q_over; do
+        for broken in words window claim recent pattern sentence seenfirst unshown noisy s_trend s_plate s_noticing s_words s_drill q_over s_sp_off s_sp_savedoff s_sp_fluent s_sp_thin s_sp_fixes s_sp_diary s_sp_const s_sp_shows s_sp_hidden s_sp_tiny s_sp_day1 s_carry; do
             echo "===== data changed: $broken (must be RED)"
             pass $broken; got=$?
             [ $got = 1 ] || { echo "NOT RED (exit $got): $broken"; status=1; }
