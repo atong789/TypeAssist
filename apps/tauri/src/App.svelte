@@ -240,7 +240,7 @@
     setTimeout(() => apply(false), 120);
   }
 
-  // Menu-bar entry: the tray's "Open TenCalmDigits" / "Settings" items show this
+  // Menu-bar entry: the tray's "Open the App" / "Settings" items show this
   // (otherwise hidden) window and ask it to land on a route. The webview stays
   // loaded across hide/show, so this listener is registered once; `app://route`
   // fires on EVERY re-show, so re-focusing here covers each menu-bar open.
@@ -508,9 +508,9 @@
         <section class="privacy-block">
           <h2 class="privacy-h">Permissions</h2>
           <p class="privacy-p">
-            The app asks for macOS Accessibility and Input Monitoring so it can see your keystrokes.
-            You can turn these off at any time in System Settings; the app simply stops watching when
-            you do.
+            The app asks for macOS Accessibility so it can see your typing — and, on some Macs, Input
+            Monitoring as well. You can turn these off at any time in System Settings; the app simply
+            stops watching when you do.
           </p>
         </section>
         <section class="privacy-block">

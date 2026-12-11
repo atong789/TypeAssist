@@ -245,7 +245,7 @@
         </div>
       </div>
     </div>
-    <p class="note">No need to come back here — it reconnects the moment both are on.</p>
+    <p class="note">No need to come back here — it reconnects the moment access is back on.</p>
   {/if}
 </div>
 

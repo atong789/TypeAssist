@@ -376,11 +376,12 @@ func gutter(progressLit: Bool, correctionsOn: Bool) -> (Bool, String) {
         if let a = l.range(of: "item=\""), let b = l.range(of: "\" mark=") { latest[String(l[a.upperBound..<b.lowerBound])] = l }
     }
     let marked = ["Jordan is active"] + (progressLit ? ["Progress"] : []) + (correctionsOn ? ["Corrections"] : [])
-    let plain = ["Warm-up", "Open TenCalmDigits", "Settings…", "Quit TenCalmDigits"] + (progressLit ? [] : ["Progress"]) + (correctionsOn ? [] : ["Corrections"])
+    let plain = ["Warm-up", "Open the App", "Settings…", "Quit Jordan"] + (progressLit ? [] : ["Progress"]) + (correctionsOn ? [] : ["Corrections"])
     let column = Set(marked.map { value(latest[$0] ?? "", "mark") })
     let ok = !lines.isEmpty && lines.allSatisfy { value($0, "indent") == 0 }
         && column.count == 1 && column.first! >= 12
         && plain.allSatisfy { value(latest[$0] ?? "", "mark") == 0 }
+        && !latest.keys.contains { $0.contains("TenCalmDigits") }   // the menu names one product: Jordan
     return (ok, lines.isEmpty ? "no MENU_ROW line" : latest.values.map { String($0.drop { $0 != "M" }) }.sorted().joined(separator: " / "))
 }
 /// The same signal inside the menu: on Progress, and on nothing else.
@@ -491,7 +492,7 @@ if mode == "longest" { insightLock(longest) }
 func storyLock() -> Never {
     let quiet = mode == "quiet" || mode == "q_over"   // q_over: bars cleared, so "absent" must fail
     // Straight from the menu, so the dropdown's own sentence is never marked shown.
-    guard app.menu("Open TenCalmDigits") else { check(false, "Open TenCalmDigits is in the menu"); finish(1) }
+    guard app.menu("Open the App") else { check(false, "Open the App is in the menu"); finish(1) }
     guard let opened = until(8, { app.window(width: 760...800) }) else { check(false, "the app window opens"); finish(1) }
     var main = opened
     AXUIElementPerformAction(main, kAXRaiseAction as CFString)
@@ -663,16 +664,16 @@ func storyLock() -> Never {
         if let w = until(8, { app.window(width: 760...800) }) { main = w; wait(1); fresh("via the dropdown's Progress") }
         else { check(false, "the doorway opens the app window") }
     } else { check(false, "the dropdown opens") }
-    // 2. Open TenCalmDigits, then the sidebar
+    // 2. Open the App, then the sidebar
     dirty()
     closeWindow()
-    if app.menu("Open TenCalmDigits"), let w = until(8, { app.window(width: 760...800) }) {
+    if app.menu("Open the App"), let w = until(8, { app.window(width: 760...800) }) {
         main = w; wait(1)
         if let tab = until(6, { find(main, role: kAXRadioButtonRole, where: { $0 == "Progress" }) }) { _ = app.press(tab) }
         _ = until(8, { find(main, role: kAXCheckBoxRole, where: { $0.hasPrefix("q — ") }) })
         wait(1)
-        fresh("via Open TenCalmDigits, then Progress in the sidebar")
-    } else { check(false, "Open TenCalmDigits opens the app window") }
+        fresh("via Open the App, then Progress in the sidebar")
+    } else { check(false, "Open the App opens the app window") }
     print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))")
     finish(failures == 0 ? 0 : 1)
 }
@@ -681,8 +682,8 @@ func storyLock() -> Never {
 /// always on) shows with the speed switch OFF; "Typing speed" (words a minute) is
 /// off by default and, once on, is the only words-a-minute number on the screen.
 func speedLock(_ plan: SpeedPlan) -> Never {
-    guard app.menu("Open TenCalmDigits"), let opened = until(8, { app.window(width: 760...800) }) else {
-        check(false, "Open TenCalmDigits opens the app window"); finish(1)
+    guard app.menu("Open the App"), let opened = until(8, { app.window(width: 760...800) }) else {
+        check(false, "Open the App opens the app window"); finish(1)
     }
     let main = opened
     AXUIElementPerformAction(main, kAXRaiseAction as CFString)
@@ -822,7 +823,7 @@ func cleanLock(carry: Bool) throws -> Never {
         guard until(20, { a.logText.contains("capture health -> Live") ? true : nil }) != nil,
               !a.logText.contains(NSHomeDirectory() + "/.typeassist/") else { return nil }
         a.askForAccessibility()
-        guard a.menu("Open TenCalmDigits"), let w = until(8, { a.window(width: 760...800) }) else { return nil }
+        guard a.menu("Open the App"), let w = until(8, { a.window(width: 760...800) }) else { return nil }
         AXUIElementPerformAction(w, kAXRaiseAction as CFString)
         wait(1)
         if let t = until(6, { find(w, role: kAXRadioButtonRole, where: { $0 == "Settings" }) }) { _ = a.press(t) }
