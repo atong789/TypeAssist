@@ -358,7 +358,7 @@ fn lock_icon() -> tauri::image::Image<'static> {
 /// (acceptable: "nobody practices typing during a fullscreen call").
 fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<CheckMenuItem<R>> {
     // The locked design-doc v23 §03 "while-learning" menu, top to bottom:
-    //   status · Warm-up · Progress · Open TenCalmDigits · Settings… · ─── · Quit
+    //   status · Warm-up · Progress · Open the App · Settings… · ─── · Quit
     // Status is a non-interactive header (disabled, so it never highlights or
     // fires); its text + dot are updated live by the debounced capture-UI
     // listener below. Active = a small filled blue dot; stopped = a small hollow
@@ -388,7 +388,7 @@ fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<CheckMenuItem<R>>
         "Reconnect…",
         attention::PROGRESS.name,
     ]));
-    let open_main = MenuItem::with_id(app, "open_main", "Open TenCalmDigits", true, None::<&str>)?;
+    let open_main = MenuItem::with_id(app, "open_main", "Open the App", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
     // Recovery actions — built now, but NOT in the menu while active. The
     // debounced capture-UI listener inserts exactly one of them directly under
@@ -433,7 +433,7 @@ fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<CheckMenuItem<R>>
     // the very bottom.
     let sep = PredefinedMenuItem::separator(app)?;
     let sep_quit = PredefinedMenuItem::separator(app)?;
-    let quit = PredefinedMenuItem::quit(app, Some("Quit TenCalmDigits"))?;
+    let quit = PredefinedMenuItem::quit(app, Some("Quit Jordan"))?;
     let menu = Menu::with_items(
         app,
         &[
