@@ -32,6 +32,7 @@ pub mod motor_ledger;
 pub mod motor_map;
 pub mod motor_signal;
 pub mod persist;
+pub mod proper_forms;
 pub mod resolver;
 pub mod score;
 pub mod slip_class;
@@ -63,6 +64,7 @@ pub use kill_switch::{
     SHADOW_NONWORD_BAR_MID, SHADOW_NONWORD_BAR_SHORT, STALE_AFTER_MS, STRONG_AFFECTEDNESS,
 };
 pub use lexicon::{Lexicon, LEXICON_VERSION};
+pub use proper_forms::{capital_fix, recase_target, CAPITAL_ONLY};
 pub use lexicon_proposal::{
     clean_learned_word, load_learned_lexicon, load_learned_state, persist_if_dirty as lexicon_persist_if_dirty, read_learned_words,
     save_learned_lexicon, save_learned_state, LearnedState, TeachError, HoldReason, Lane, LexiconProposal, LexiconProposer,

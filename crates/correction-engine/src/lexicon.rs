@@ -71,7 +71,7 @@ use crate::spelling_variant::SpellingVariant;
 ///       guarded so a variant word can never re-enter "known" (see
 ///       [`crate::spelling_variant::is_variant_word`] /
 ///       [`crate::LexiconProposer::note_record`]); novel words learn normally.
-pub const LEXICON_VERSION: u32 = 4;
+pub const LEXICON_VERSION: u32 = 5;
 
 /// Bundled clean spelling dictionary — SCOWL cumulative size-50, en_US
 /// flavour (english-words + american-words + variant_1-words +
@@ -162,6 +162,12 @@ impl Lexicon {
         }
         for &seed in SEED_PROPER_NOUNS {
             clean.insert(seed.to_ascii_lowercase());
+        }
+        // Capital-only words (nationalities, languages, religions): known, so a
+        // correctly typed `British` is never read as a non-word and mangled into
+        // `Brutish`. See `proper_forms`.
+        for w in crate::proper_forms::lowercase_forms() {
+            clean.insert(w.to_ascii_lowercase());
         }
 
         let mut freq: HashMap<String, u64> = HashMap::with_capacity(60_000);
@@ -379,6 +385,86 @@ const _: () = assert!(LEXICON_VERSION >= 1);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- Capital-only words (proper_forms) ------------------------------
+
+    /// The inclusion rule, measured against the BUNDLED files (not the merged
+    /// set): a word with a lowercase dictionary sense stays out of the table, so
+    /// it is never nagged. Fails the build if a word like `english` or `arabic`
+    /// turns out to be a lowercase dictionary word.
+    #[test]
+    fn no_capital_only_word_is_a_lowercase_dictionary_word() {
+        let raw: std::collections::HashSet<String> = WORDS_CLEAN
+            .lines()
+            .chain(WORDS_UK.lines())
+            .map(|l| l.trim().to_ascii_lowercase())
+            .collect();
+        for w in crate::proper_forms::CAPITAL_ONLY {
+            assert!(
+                !raw.contains(&w.to_ascii_lowercase()),
+                "{w}: its lowercase form is a dictionary word, so it is dual-use and must not be listed"
+            );
+        }
+    }
+
+    #[test]
+    fn capital_only_words_are_known_and_never_mangled() {
+        let lex = Lexicon::load();
+        let mm = crate::MotorMap::new();
+        for w in crate::proper_forms::CAPITAL_ONLY {
+            assert!(lex.is_known(w), "{w} must be known");
+            assert!(lex.is_known(&w.to_ascii_lowercase()), "{w} (lowercase)");
+            let scan = crate::kill_switch::shadow_convergence_scan(w, &lex, &mm);
+            assert!(!scan.convergent && scan.target.is_none(), "{w} was converged on {:?}", scan.target);
+        }
+        // The measured mangles.
+        for (w, bad) in [
+            ("British", "brutish"),
+            ("German", "germane"),
+            ("Dutch", "ditch"),
+            ("Irish", "iris"),
+            ("Greek", "geek"),
+            ("Finnish", "finish"),
+            ("Hindu", "hind"),
+            ("Hindi", "hind"),
+            ("Muslim", "muslin"),
+            ("Latin", "lain"),
+            // Found by the full sweep (not in the first list).
+            ("Scottish", "sottish"),
+            ("Mormon", "moron"),
+            ("Islam", "slam"),
+            ("Jew", "new"),
+            ("Quaker", "quake"),
+            ("Gaelic", "garlic"),
+            ("Malay", "malady"),
+            ("Inuit", "intuit"),
+            ("Tamil", "tail"),
+            ("Jain", "main"),
+            ("Amish", "famish"),
+            ("Saxon", "axon"),
+            ("Samoan", "sampan"),
+            ("Barbadian", "barbarian"),
+            ("Guinean", "guinea"),
+            ("Latina", "patina"),
+            ("Germans", "germane"),
+            ("Greeks", "geeks"),
+            ("Hindus", "hinds"),
+            ("Jews", "news"),
+            ("Muslims", "muslins"),
+        ] {
+            let scan = crate::kill_switch::shadow_convergence_scan(w, &lex, &mm);
+            assert_ne!(scan.target.as_deref(), Some(bad), "{w} -> {bad}");
+        }
+    }
+
+    #[test]
+    fn dual_use_words_are_still_known_lowercase_and_untouched() {
+        let lex = Lexicon::load();
+        for w in ["french", "polish", "china", "turkey", "welsh", "march", "scotch"] {
+            assert!(lex.is_known(w), "{w}");
+        }
+    }
+
 
     fn lex() -> Lexicon {
         Lexicon::load()
