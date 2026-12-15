@@ -792,14 +792,18 @@ impl LexiconProposer {
         if let Some(pw) = prev_word.as_ref() {
             self.retract_kept_contribution(pw);
         }
-        if matches!(record.outcome, Outcome::Kept) {
+        // A Kept after a shown bubble is the user missing or ignoring it, not
+        // choosing the word: it is never an occasion. Recorded as Pending so a
+        // later re-resolution has nothing to retract.
+        let counts = matches!(record.outcome, Outcome::Kept) && !record.bubble_offered;
+        if counts {
             self.credit_kept_contribution(record);
         }
         self.record_contributions.insert(
             record.id,
             RecordContribution {
                 word: word.clone(),
-                outcome: record.outcome,
+                outcome: if counts { record.outcome } else { Outcome::Pending },
             },
         );
 
@@ -2104,6 +2108,58 @@ mod tests {
         // Single occasion → Provisional (slow lane confirmation
         // threshold is higher; 5 occasions needed for Confirmed).
         assert_eq!(prop.tier, ProposalTier::Provisional);
+    }
+
+    #[test]
+    fn a_kept_after_a_shown_bubble_never_counts() {
+        // Ten ignored bubbles on a slow-lane word: no occasion, never learned.
+        let mut ledger = DecisionLedger::new();
+        let _g = serial_setup();
+        let mut p = LexiconProposer::new();
+        for _ in 0..10 {
+            let id = append_slow(&mut ledger, "lol", "lot", 0.4, Confidence::Medium, clean_motor("lol"));
+            assert!(ledger.set_bubble_offered("lol", true));
+            let kept = flip_outcome(&mut ledger, id, Outcome::Kept);
+            assert!(kept.bubble_offered);
+            p.note_record(&kept);
+        }
+        assert!(p.get("lol").map_or(true, |w| w.occasions == 0 && w.tier != ProposalTier::Confirmed));
+        // The same word kept with no bubble shown still counts as before.
+        for _ in 0..CONFIRMED_OCCASIONS_THRESHOLD_SLOW {
+            let id = append_slow(&mut ledger, "lol", "lot", 0.4, Confidence::Medium, clean_motor("lol"));
+            let kept = flip_outcome(&mut ledger, id, Outcome::Kept);
+            p.note_record(&kept);
+        }
+        assert_eq!(p.get("lol").unwrap().tier, ProposalTier::Confirmed);
+    }
+
+    #[test]
+    fn the_flag_finds_a_word_sealed_inside_quotes() {
+        let mut ledger = DecisionLedger::new();
+        let _g = serial_setup();
+        let mut p = LexiconProposer::new();
+        for _ in 0..10 {
+            let id = append_slow(&mut ledger, "'lol'", "lot", 0.4, Confidence::Medium, clean_motor("lol"));
+            assert!(ledger.set_bubble_offered("lol", true), "quoted record must match");
+            let kept = flip_outcome(&mut ledger, id, Outcome::Kept);
+            p.note_record(&kept);
+        }
+        assert!(p.get("lol").map_or(true, |w| w.occasions == 0));
+    }
+
+    #[test]
+    fn an_undo_makes_the_kept_count_again() {
+        let mut ledger = DecisionLedger::new();
+        let _g = serial_setup();
+        let mut p = LexiconProposer::new();
+        for _ in 0..CONFIRMED_OCCASIONS_THRESHOLD_SLOW {
+            let id = append_slow(&mut ledger, "lol", "lot", 0.4, Confidence::Medium, clean_motor("lol"));
+            ledger.set_bubble_offered("lol", true);
+            ledger.set_bubble_offered("lol", false); // Esc undo
+            let kept = flip_outcome(&mut ledger, id, Outcome::Kept);
+            p.note_record(&kept);
+        }
+        assert_eq!(p.get("lol").unwrap().tier, ProposalTier::Confirmed);
     }
 
     #[test]

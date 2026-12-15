@@ -280,6 +280,7 @@
     cursor: pointer;
   }
   .close:hover {
+    background: rgba(var(--ink-rgb), 0.08);
     background: color-mix(in srgb, canvastext 8%, canvas);
     color: canvastext;
   }
@@ -296,7 +297,8 @@
     height: 2.4rem;
     margin: 0.2rem 0 0.9rem;
     border-radius: 999px;
-    background: color-mix(in srgb, var(--focus-ring) 14%, canvas);
+    background: rgba(10, 132, 255, 0.14);
+    background: color-mix(in srgb, #0a84ff 14%, canvas);
     color: var(--focus-ring);
   }
   .badge .ti {
@@ -304,7 +306,8 @@
   }
   /* Reconnected state — blue check, never green (mirrors onboarding step 2). */
   .badge-ok {
-    background: color-mix(in srgb, var(--link) 14%, canvas);
+    background: rgba(var(--link-rgb), 0.14);
+    background: color-mix(in srgb, color-mix(in srgb, #0a84ff 78%, canvastext) 14%, canvas);
     color: var(--link);
   }
 
@@ -367,6 +370,7 @@
     width: 1.15rem;
     height: 1.15rem;
     border-radius: 999px;
+    border: 2px solid rgba(var(--ink-rgb), 0.32);
     border: 2px solid color-mix(in srgb, canvastext 32%, canvas);
     box-sizing: border-box;
   }
@@ -407,7 +411,8 @@
     cursor: pointer;
   }
   .perm-btn:hover {
-    background: color-mix(in srgb, var(--focus-ring) 88%, black);
+    background: #0974e0;
+    background: color-mix(in srgb, #0a84ff 88%, black);
   }
   .perm-btn:focus {
     outline: 3px solid var(--focus-ring);
@@ -444,7 +449,8 @@
     cursor: pointer;
   }
   .btn-primary:hover {
-    background: color-mix(in srgb, var(--focus-ring) 88%, black);
+    background: #0974e0;
+    background: color-mix(in srgb, #0a84ff 88%, black);
   }
   .btn-primary:focus {
     outline: 3px solid var(--focus-ring);

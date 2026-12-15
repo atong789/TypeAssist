@@ -42,6 +42,11 @@
   // when capture is demonstrably running.
   $: axOn = axGranted || captureLive;
   $: imOn = imGranted || captureLive;
+  // The helper itself reported Accessibility ON but Input Monitoring OFF. Only
+  // that proves a separate grant is missing. "Accessibility is on and capture
+  // isn't live yet" does NOT: the helper may simply not have restarted yet (that
+  // gap flashed this row for a moment on macOS 13, then capture came up).
+  let imReportedMissing = false;
 
   let rootEl: HTMLElement;
   let inputEl: HTMLInputElement | undefined;
@@ -110,6 +115,7 @@
   const POLL_MS = 3000;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   function ensurePolling() {
+    ensureQuick();
     if (pollTimer) return;
     // `start_capture` (not `restart_capture`): on a first run the engine is
     // deferred, so this is what lazily spawns the sidecar the moment the user
@@ -120,7 +126,31 @@
     invoke("start_capture").catch(() => {}); // spawn/probe immediately
     pollTimer = setInterval(() => invoke("start_capture").catch(() => {}), POLL_MS);
   }
+  // Instant, no-prompt read of the grant itself (cheap), so "Allowed" shows within
+  // a fraction of a second of the switch flipping — not after the next capture
+  // probe. The moment it turns on we also probe capture right away.
+  const QUICK_MS = 500;
+  let quickTimer: ReturnType<typeof setInterval> | null = null;
+  async function quickCheck() {
+    const on = await invoke<boolean>("accessibility_now").catch(() => false);
+    if (on && !axGranted) {
+      axGranted = true;
+      invoke("start_capture").catch(() => {}); // don't wait for the 3 s poll
+    }
+  }
+  function ensureQuick() {
+    if (quickTimer) return;
+    quickCheck();
+    quickTimer = setInterval(quickCheck, QUICK_MS);
+  }
+  function stopQuick() {
+    if (quickTimer) {
+      clearInterval(quickTimer);
+      quickTimer = null;
+    }
+  }
   function stopPolling() {
+    stopQuick();
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -222,8 +252,11 @@
     listen<{ accessibility: boolean; input_monitoring: boolean }>(
       "engine://permission-status",
       (e) => {
-        axGranted = !!e.payload?.accessibility;
+        // A late report from a helper that started before the grant must not undo
+        // what the instant check already saw.
+        axGranted = axGranted || !!e.payload?.accessibility;
         imGranted = !!e.payload?.input_monitoring;
+        imReportedMissing = !!e.payload?.accessibility && !e.payload?.input_monitoring;
       },
     ).then((un) => (unlistenPerms = un));
     tick().then(() => inputEl?.focus());
@@ -273,7 +306,7 @@
              behaviour (Karabiner relies on it; see docs/macos-signing.md). So we
              DON'T list Input Monitoring as an upfront step: the row appears ONLY
              if, after Accessibility is granted, capture still isn't satisfied
-             (`axOn && !imOn`) — i.e. only if a future macOS decouples the two, or
+             (`axOn && !imOn && imReportedMissing`) — i.e. only if a future macOS decouples the two, or
              a machine genuinely needs the separate grant. `imOn` folds capture
              health (`imGranted || captureLive`), so it flips true the instant the
              subsumption resolves — the row never flashes in the common case.
@@ -305,7 +338,7 @@
           <!-- Conditional: only when Accessibility is granted but capture still
                isn't satisfied (subsumption absent). Never rendered in the common
                case, so it's always the pending state — no "Allowed" branch. -->
-          {#if axOn && !imOn}
+          {#if axOn && !imOn && imReportedMissing}
             <div class="ob-perm">
               <span class="ob-perm-status" aria-hidden="true">
                 <span class="ob-perm-ring"></span>
@@ -321,7 +354,15 @@
           {/if}
         </div>
 
-        <p class="ob-fine">Jordan moves on the moment capture starts.</p>
+        <!-- Never a silent gap: once Accessibility is on but capture isn't running
+             yet, say so (polite live region, so it is also announced). -->
+        <p class="ob-fine" role="status" aria-live="polite">
+          {#if axOn && !captureLive}
+            Accessibility is on — starting Jordan…
+          {:else}
+            Jordan moves on the moment capture starts.
+          {/if}
+        </p>
       {:else}
         <h1 class="ob-hi">{name.trim() ? `All set, ${name.trim()}.` : "All set."}</h1>
         <p class="ob-lede">
@@ -444,6 +485,7 @@
     width: 1.15rem;
     height: 1.15rem;
     border-radius: 999px;
+    border: 2px solid rgba(var(--ink-rgb), 0.32);
     border: 2px solid color-mix(in srgb, canvastext 32%, canvas);
     box-sizing: border-box;
   }
@@ -485,7 +527,8 @@
     cursor: pointer;
   }
   .ob-perm-btn:hover {
-    background: color-mix(in srgb, var(--focus-ring) 88%, black);
+    background: #0974e0;
+    background: color-mix(in srgb, #0a84ff 88%, black);
   }
   .ob-perm-btn:focus {
     outline: 3px solid var(--focus-ring);
@@ -515,6 +558,7 @@
     padding: 0.7rem 0.8rem;
     border-radius: 9px;
     border: 1px solid var(--hairline);
+    background: rgba(var(--ink-rgb), 0.04);
     background: color-mix(in srgb, canvastext 4%, canvas);
     color: canvastext;
   }
@@ -535,7 +579,8 @@
     margin: 0 0 0.8rem;
     padding: 0.45rem 0.8rem;
     border-radius: 999px;
-    background: color-mix(in srgb, var(--focus-ring) 14%, canvas);
+    background: rgba(10, 132, 255, 0.14);
+    background: color-mix(in srgb, #0a84ff 14%, canvas);
     color: canvastext;
     font-size: 1rem;
     font-weight: 600;
@@ -558,7 +603,8 @@
     cursor: pointer;
   }
   .ob-btn-primary:hover {
-    background: color-mix(in srgb, var(--focus-ring) 88%, black);
+    background: #0974e0;
+    background: color-mix(in srgb, #0a84ff 88%, black);
   }
   .ob-btn-primary:focus {
     outline: 3px solid var(--focus-ring);
@@ -586,12 +632,14 @@
     font-size: 0.92rem;
     font-weight: 500;
     border-radius: 9px;
+    border: 1px solid rgba(var(--ink-rgb), 0.28);
     border: 1px solid color-mix(in srgb, canvastext 28%, canvas);
     background: transparent;
     color: canvastext;
     cursor: pointer;
   }
   .ob-btn:hover {
+    background: rgba(var(--ink-rgb), 0.06);
     background: color-mix(in srgb, canvastext 6%, canvas);
   }
   .ob-btn.next {
@@ -600,17 +648,21 @@
     color: #fff;
   }
   .ob-btn.next:hover {
-    background: color-mix(in srgb, var(--focus-ring) 88%, black);
+    background: #0974e0;
+    background: color-mix(in srgb, #0a84ff 88%, black);
   }
   /* Step 2: Next is disabled until both grants land (manual fallback). */
   .ob-btn.next:disabled {
-    background: color-mix(in srgb, var(--focus-ring) 38%, canvas);
+    background: rgba(10, 132, 255, 0.38);
+    background: color-mix(in srgb, #0a84ff 38%, canvas);
     border-color: transparent;
+    color: rgba(255, 255, 255, 0.75);
     color: color-mix(in srgb, #fff 75%, transparent);
     cursor: default;
   }
   .ob-btn.next:disabled:hover {
-    background: color-mix(in srgb, var(--focus-ring) 38%, canvas);
+    background: rgba(10, 132, 255, 0.38);
+    background: color-mix(in srgb, #0a84ff 38%, canvas);
   }
   .ob-btn:focus {
     outline: 3px solid var(--focus-ring);
@@ -630,6 +682,7 @@
     width: 9px;
     height: 9px;
     border-radius: 50%;
+    background: rgba(var(--ink-rgb), 0.22);
     background: color-mix(in srgb, canvastext 22%, canvas);
   }
   .ob-dot.on {

@@ -74,7 +74,7 @@ use crate::ConfidenceTier;
 /// (those never contribute, regardless of pause). The panel uses
 /// this to grey out + tag rows that were observed but not learned
 /// from — the missing signal in the original pause UX.
-pub const LOG_VERSION: u32 = 5;
+pub const LOG_VERSION: u32 = 6;
 
 /// **PLACEHOLDER capacity.** A few hundred records — enough to span a
 /// typical writing session without growing unbounded. Tune from real
@@ -241,6 +241,13 @@ pub struct LogRecord {
     /// reading [`crate::LexiconProposer::credit_paused`] for the
     /// state-at-note-time.
     pub credited: Option<bool>,
+    /// A correction bubble was shown for this word. A `Kept` verdict on
+    /// such a record is the user missing or ignoring the bubble, not a
+    /// deliberate choice, so it never counts toward learning the word
+    /// ([`crate::LexiconProposer::note_record`]). Cleared when the user
+    /// undoes an accepted fix (Esc): bringing the word back is deliberate.
+    #[serde(default)]
+    pub bubble_offered: bool,
     /// Shape version — bump [`LOG_VERSION`] alongside any change to
     /// [`LogRecord`] / [`Outcome`] / [`LogConfidence`].
     pub log_version: u32,
@@ -377,6 +384,7 @@ impl DecisionLedger {
             // Pending → no contribution yet → no credited verdict.
             // Filled in by `set_credited` at Kept-resolution time.
             credited: None,
+            bubble_offered: false,
             log_version: LOG_VERSION,
         };
 
@@ -412,6 +420,25 @@ impl DecisionLedger {
     /// transitioning.
     pub fn get(&self, id: u64) -> Option<&LogRecord> {
         self.records.iter().find(|r| r.id == id)
+    }
+
+    /// Mark (`offered = true`) or unmark the newest record for `typed`
+    /// (case-insensitive) as having had a bubble shown. Returns whether a
+    /// record matched. Newest first, since the bubble is for the word just
+    /// sealed.
+    pub fn set_bubble_offered(&mut self, typed: &str, offered: bool) -> bool {
+        // `original_text` can carry surrounding quotes the bubble's word has
+        // stripped; compare as the lexicon does, or the flag silently misses.
+        let want = crate::lexicon_proposal::clean_learned_word(typed);
+        for r in self.records.iter_mut().rev() {
+            if crate::lexicon_proposal::clean_learned_word(&r.original_text)
+                .eq_ignore_ascii_case(&want)
+            {
+                r.bubble_offered = offered;
+                return true;
+            }
+        }
+        false
     }
 
     /// Write the `credited` slot of record `id`. Called by the engine

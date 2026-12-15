@@ -99,6 +99,7 @@
     padding: 0.6rem 0.8rem;
     border-radius: 9px;
     border: 1px solid var(--hairline);
+    background: rgba(var(--ink-rgb), 0.03);
     background: color-mix(in srgb, canvastext 3%, canvas);
   }
   .summary-date {
@@ -160,14 +161,17 @@
     color: #fff;
   }
   .btn-primary:hover {
-    background: color-mix(in srgb, var(--focus-ring) 88%, black);
+    background: #0974e0;
+    background: color-mix(in srgb, #0a84ff 88%, black);
   }
   .btn-ghost {
     background: transparent;
+    border: 1px solid rgba(var(--ink-rgb), 0.28);
     border: 1px solid color-mix(in srgb, canvastext 28%, canvas);
     color: canvastext;
   }
   .btn-ghost:hover {
+    background: rgba(var(--ink-rgb), 0.06);
     background: color-mix(in srgb, canvastext 6%, canvas);
   }
   .btn-ghost:disabled {

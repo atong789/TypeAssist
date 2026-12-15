@@ -90,7 +90,8 @@
     padding: 0.6rem 0.75rem;
     border: 1px dashed var(--focus-ring);
     border-radius: 10px;
-    background: color-mix(in srgb, canvas 92%, var(--focus-ring));
+    background: rgba(10, 132, 255, 0.08);
+    background: color-mix(in srgb, canvas 92%, #0a84ff);
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
   }
   .dev-title {
@@ -124,13 +125,16 @@
     cursor: pointer;
   }
   .dev-btn:hover {
+    background: rgba(var(--ink-rgb), 0.06);
     background: color-mix(in srgb, canvastext 6%, canvas);
   }
   .dev-btn.on {
-    background: color-mix(in srgb, var(--focus-ring) 18%, canvas);
+    background: rgba(10, 132, 255, 0.18);
+    background: color-mix(in srgb, #0a84ff 18%, canvas);
     color: canvastext;
     font-weight: 600;
-    border-color: color-mix(in srgb, var(--focus-ring) 40%, canvas);
+    border-color: rgba(10, 132, 255, 0.4);
+    border-color: color-mix(in srgb, #0a84ff 40%, canvas);
   }
   .dev-wide {
     width: 100%;

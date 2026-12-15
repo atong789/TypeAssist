@@ -119,6 +119,7 @@
     font: inherit;
     font-size: 0.95rem;
     color: canvastext;
+    background: rgba(var(--ink-rgb), 0.04);
     background: color-mix(in srgb, canvastext 4%, canvas);
     border: 1px solid var(--hairline);
     border-radius: 9px;
@@ -208,7 +209,8 @@
     color: #fff;
   }
   .btn-primary:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--focus-ring) 88%, black);
+    background: #0974e0;
+    background: color-mix(in srgb, #0a84ff 88%, black);
   }
   .btn-primary:disabled {
     opacity: 0.45;

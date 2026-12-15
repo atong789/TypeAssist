@@ -429,6 +429,7 @@
     padding: 0.6rem 0.85rem;
     border-radius: 8px;
     border: 1px solid var(--hairline);
+    background: rgba(var(--ink-rgb), 0.03);
     background: color-mix(in srgb, canvastext 3%, canvas);
     color: var(--text-secondary);
     font-size: 0.9rem;
@@ -498,6 +499,7 @@
     padding: 0;
     border: none;
     border-radius: 12px;
+    background: rgba(var(--ink-rgb), 0.22);
     background: color-mix(in srgb, canvastext 22%, canvas);
     cursor: pointer;
   }
@@ -553,17 +555,20 @@
     color: #fff;
   }
   .btn-primary:hover {
-    background: color-mix(in srgb, var(--focus-ring) 88%, black);
+    background: #0974e0;
+    background: color-mix(in srgb, #0a84ff 88%, black);
   }
   /* Destructive action — NEUTRAL muted outline (never red; the app avoids red/green
      for colour-blind safety). Destructiveness is carried by the amber alert icon,
      the copy, the confirm step, and Cancel being the highlighted blue default. */
   .btn-danger {
     background: transparent;
+    border: 1px solid rgba(var(--ink-rgb), 0.28);
     border: 1px solid color-mix(in srgb, canvastext 28%, canvas);
     color: var(--text-secondary);
   }
   .btn-danger:hover {
+    background: rgba(var(--ink-rgb), 0.06);
     background: color-mix(in srgb, canvastext 6%, canvas);
     color: canvastext;
   }
@@ -667,6 +672,7 @@
     margin-top: 1rem;
     padding: 0.6rem 0.8rem;
     border-radius: 9px;
+    background: rgba(var(--ink-rgb), 0.04);
     background: color-mix(in srgb, canvastext 4%, canvas);
     font-size: 0.86rem;
   }
