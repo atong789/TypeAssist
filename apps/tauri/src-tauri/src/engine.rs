@@ -1183,6 +1183,49 @@ struct DecisionPayload {
     decision_version: u32,
 }
 
+/// The capital-only lane (`proper_forms`): a table word typed entirely in
+/// lowercase gets its capital form offered. Counted so every table word reconciles
+/// to exactly one outcome. `None` for anything else, including a word the user
+/// Kept lowercase (teach-back is the one opt-out).
+fn capital_only_lane(
+    inner: &str,
+    lexicon: &Lexicon,
+    funnel: &mut Funnel,
+) -> Option<&'static str> {
+    correction_engine::proper_forms::canonical(inner)?;
+    funnel.case_matched += 1;
+    match correction_engine::capital_fix(inner) {
+        None => {
+            funnel.case_cased += 1;
+            None
+        }
+        Some(_) if lexicon.is_learned(inner) => {
+            funnel.case_kept += 1;
+            None
+        }
+        Some(c) => {
+            funnel.case_proposed += 1;
+            Some(c)
+        }
+    }
+}
+
+/// The bubble's highlighted letters. A fix that changes only capitals has no
+/// letter edit, so mark the letters whose case changes; otherwise the usual
+/// case-independent alignment.
+fn highlight_indices(typed: &str, target: &str) -> Vec<usize> {
+    if typed != target && typed.eq_ignore_ascii_case(target) {
+        return typed
+            .chars()
+            .zip(target.chars())
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| i)
+            .collect();
+    }
+    correction_engine::corrected_target_indices(&typed.to_lowercase(), &target.to_lowercase())
+}
+
 /// Re-apply the user's capitalisation pattern to a (lowercase) correction
 /// target, so a fix never changes their casing: `Teh → The`, `WAHT → WHAT`,
 /// `teh → the`. All-caps (2+ letters) → upper; leading capital → capitalise the
@@ -1362,6 +1405,20 @@ struct Funnel {
     /// length-delta, not host-redundancy. Same-length slips and native-app slips
     /// never land here.
     weld_suppressed: u64,
+    /// **Capital-only words (Principle #7).** Every sealed word that is a
+    /// capital-only table word (`proper_forms`) lands in exactly one bucket:
+    /// `proposed` (typed all-lowercase, a capital fix proposed by the lane, before
+    /// the Corrections switch and suppressions), `kept` (the user
+    /// Kept it lowercase — never offered), or `cased` (already right, ALL CAPS or
+    /// mixed — left alone). `matched = proposed + kept + cased`, reconciled in the
+    /// dump (`CASE_FIX_INTEGRITY_BROKEN`). Counts only; never the word.
+    case_matched: u64,
+    case_proposed: u64,
+    case_kept: u64,
+    case_cased: u64,
+    /// Capital-only bubbles actually shown (after the Corrections switch and every
+    /// suppression). `shown <= proposed`; the gap is withheld, not lost.
+    case_shown: u64,
     /// **L1 space-drop detection (Principle #7, QA-15 Step 1 — observe-only).**
     /// `space_observed` is the latest cumulative space-keyDown total the L1 tap
     /// reported ([`InputEvent::SpaceObserved`]); `space_accepted` is the spaces
@@ -1422,6 +1479,15 @@ impl Funnel {
     /// Emit the structured funnel line to the log. Same output for both
     /// callers (the Cmd+Shift+F chord and the 60s auto-dump).
     fn dump(&self) {
+        if self.case_matched != self.case_proposed + self.case_kept + self.case_cased {
+            tracing::warn!(
+                "CASE_FIX_INTEGRITY_BROKEN matched={} offered={} kept={} cased={}",
+                self.case_matched,
+                self.case_proposed,
+                self.case_kept,
+                self.case_cased
+            );
+        }
         tracing::info!(
             "FUNNEL_DUMP {{ c_keystrokes_received: {}, c_autorepeat_dropped: {}, \
              c_keystrokes_accepted: {}, \
@@ -1431,7 +1497,8 @@ impl Funnel {
              c_word_pattern_saves: {}, c_corrections: {{applied: {}, undone: {}}}, \
              c_line_clear_words: {{unverdicted: {}, counted: {}}}, \
              c_competitor_deferred: {}, c_dead_zone_suppressed: {}, \
-             c_weld_suppressed: {}, c_space: {{observed: {}, accepted: {}, \
+             c_weld_suppressed: {}, c_case_fix: {{matched: {}, proposed: {}, kept: {}, \
+             cased: {}, shown: {}}}, c_space: {{observed: {}, accepted: {}, \
              drops_suspected: {}}}, c_outcomes_events_vs_recorded: {{shown: {}/{}, accepted: {}/{}, \
              self_matched: {}/{}, undone: {}/{}}}, c_lexicon: {{confirmed: {}, persisted: {}, saves: {}, \
              save_errors: {}, restored: {}}}, session_started_at: {} }}",
@@ -1457,6 +1524,11 @@ impl Funnel {
             self.competitor_deferred,
             self.dead_zone_suppressed,
             self.weld_suppressed,
+            self.case_matched,
+            self.case_proposed,
+            self.case_kept,
+            self.case_cased,
+            self.case_shown,
             self.space_observed,
             self.space_accepted,
             self.space_drops_suspected,
@@ -5647,6 +5719,11 @@ pub fn spawn<R: Runtime>(
                                                                 competing.as_deref().unwrap_or("-")
                                                             );
                                                             Some((d.typed_span(), d.target_span()))
+                                                        } else if let Some(cap) =
+                                                            capital_only_lane(&inner, lexicon, &mut funnel)
+                                                        {
+                                                            fire_meta = format!("lane=capital_only target={cap}");
+                                                            Some((inner.clone(), cap.to_string()))
                                                         } else if let Some(sh) =
                                                             shadow_suggestion(&inner, &word_patterns, lexicon, &motor_map)
                                                         {
@@ -5814,6 +5891,9 @@ pub fn spawn<R: Runtime>(
                                                                     )
                                                                     .unwrap_or(g);
                                                                     let g = match_source_case(&t, &g);
+                                                                    // A target that is a capital-only word keeps its capital
+                                                                    // (`britsh` -> `British`), whatever case was typed.
+                                                                    let g = correction_engine::recase_target(&g);
                                                                     PendingSuggestion {
                                                                         typed: t,
                                                                         target: g,
@@ -5856,10 +5936,7 @@ pub fn spawn<R: Runtime>(
                                                         // the same whatever the casing) — compare the
                                                         // lowercased forms so a leading capital doesn't
                                                         // throw the alignment off.
-                                                        let highlight = correction_engine::corrected_target_indices(
-                                                            &ps.typed.to_lowercase(),
-                                                            &ps.target.to_lowercase(),
-                                                        );
+                                                        let highlight = highlight_indices(&ps.typed, &ps.target);
                                                         let _ = app_handle.emit(
                                                             EVT_CORRECTION_SUGGESTED,
                                                             CorrectionSuggestedEvent {
@@ -5889,6 +5966,12 @@ pub fn spawn<R: Runtime>(
                                                             timestamp_ms,
                                                         );
                                                         tally.add_bubble_shown();
+                                                        if ps.span_edit.is_none()
+                                                            && ps.typed != ps.target
+                                                            && ps.typed.eq_ignore_ascii_case(&ps.target)
+                                                        {
+                                                            funnel.case_shown += 1;
+                                                        }
                                                         // A word it was offered for never counts toward learning it.
                                                         ledger.set_bubble_offered(&ps.typed, true);
                                                         if ps.span_edit.is_some() {
@@ -8307,6 +8390,54 @@ mod tests {
         assert_eq!(match_source_case("Recieve", "receive"), "Receive");
         // A one-letter capital isn't "all caps" — leading-cap branch.
         assert_eq!(match_source_case("I", "i"), "I");
+    }
+
+    // ---- Capital-only words (proper_forms) --------------------------------
+
+    #[test]
+    fn capital_lane_offers_only_all_lowercase_and_reconciles() {
+        let lex = Lexicon::load();
+        let mut f = Funnel::new(0);
+        assert_eq!(capital_only_lane("chinese", &lex, &mut f), Some("Chinese"));
+        assert_eq!(capital_only_lane("Chinese", &lex, &mut f), None, "already right");
+        assert_eq!(capital_only_lane("CHINESE", &lex, &mut f), None, "shouting");
+        assert_eq!(capital_only_lane("china", &lex, &mut f), None, "dual-use, not listed");
+        assert_eq!(capital_only_lane("the", &lex, &mut f), None, "not a table word: uncounted");
+        assert_eq!((f.case_matched, f.case_proposed, f.case_kept, f.case_cased), (3, 1, 0, 2));
+        // The user Kept it lowercase: never offered again, and counted.
+        lex.learn("chinese");
+        assert_eq!(capital_only_lane("chinese", &lex, &mut f), None);
+        assert_eq!((f.case_matched, f.case_kept), (4, 1));
+        assert_eq!(f.case_matched, f.case_proposed + f.case_kept + f.case_cased);
+    }
+
+    #[test]
+    fn a_capital_only_fix_is_not_a_slip_and_never_a_pattern() {
+        // Case-only: no slip class, no pattern/outcome record, so Progress
+        // accuracy, the motor map and Impact never see it.
+        assert!(correction_engine::classify_slip("chinese", "Chinese").is_none());
+        assert!(!outcome_pair_recordable("chinese", "Chinese"));
+        // The bubble marks the letter whose case changes.
+        assert_eq!(highlight_indices("chinese", "Chinese"), vec![0]);
+        assert_eq!(highlight_indices("teh", "the"), vec![1, 2]);
+    }
+
+    #[test]
+    fn a_misspelt_capital_only_word_is_fixed_to_its_capital_form() {
+        assert_eq!(correction_engine::recase_target(&match_source_case("britsh", "british")), "British");
+        assert_eq!(correction_engine::recase_target(&match_source_case("BRITSH", "british")), "BRITISH");
+    }
+
+    /// Source-level lock: the lane runs after the space-drift check and before
+    /// the learned and bold lanes (so a lowercase table word is never handed to
+    /// them), and the pattern store is not fed case-only pairs.
+    #[test]
+    fn capital_lane_sits_between_drift_and_the_word_lanes() {
+        let src = include_str!("engine.rs");
+        let drift = src.find("let drift_hit = early_drift_hit(").unwrap();
+        let cap = src.find("capital_only_lane(&inner, lexicon, &mut funnel)").unwrap();
+        let learned = src.find("shadow_suggestion(&inner, &word_patterns, lexicon, &motor_map)").unwrap();
+        assert!(drift < cap && cap < learned, "lane order");
     }
 
     #[test]

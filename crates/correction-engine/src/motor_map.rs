@@ -1157,6 +1157,18 @@ fn align(typed: &[char], corrected: &[char]) -> Vec<AlignOp> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A capital-only fix (`chinese -> Chinese`, by Jordan or by hand) is not a
+    /// slip: no slip is recorded. (The seven letters were typed right, so they
+    /// are credited as correct, exactly as for a word left as typed.)
+    #[test]
+    fn a_case_only_correction_records_nothing() {
+        let mut m = MotorMap::new();
+        let r = m.observe_outcome(Outcome::CorrectedToOther, "chinese", Some("Chinese"), 1_000);
+        assert_eq!(r.slips, 0, "a case-only fix is not a slip");
+        assert_eq!(r.correct, 7);
+    }
+
     use super::*;
 
     const T0: Timestamp = 1_700_000_000_000;
