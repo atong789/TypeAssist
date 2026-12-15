@@ -276,6 +276,7 @@
     padding: 0.2rem 0.4rem;
     border-radius: 5px;
     border: 1px solid var(--hairline);
+    background: rgba(var(--ink-rgb), 0.07);
     background: color-mix(in srgb, canvastext 7%, canvas);
     color: canvastext;
   }

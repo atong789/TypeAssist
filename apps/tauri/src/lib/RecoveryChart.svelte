@@ -95,10 +95,18 @@
 <style>
   /* One neutral colour for everything that carries data. */
   .chart {
-    --ink: color-mix(in srgb, canvastext 58%, canvas);
+    --ink: rgba(var(--ink-rgb), 0.58);
     width: 100%;
     height: auto;
     display: block;
+  }
+  /* A custom property is always "valid", so a color-mix() value would beat the
+     plain one above on WebKit < 16.2 and then fail at use. Only offer it where
+     color-mix() exists. */
+  @supports (color: color-mix(in srgb, red, blue)) {
+    .chart {
+      --ink: color-mix(in srgb, canvastext 58%, canvas);
+    }
   }
   .grid {
     stroke: var(--hairline);

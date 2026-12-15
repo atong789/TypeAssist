@@ -483,7 +483,13 @@
     flex-direction: column;
     justify-content: center;
     /* Neutral trend-line color — mirror, not scoreboard; never red. */
-    --trend-line: color-mix(in srgb, canvastext 45%, canvas);
+    --trend-line: rgba(var(--ink-rgb), 0.45);
+  }
+  /* Only where color-mix() exists (see RecoveryChart.svelte). */
+  @supports (color: color-mix(in srgb, red, blue)) {
+    .panel {
+      --trend-line: color-mix(in srgb, canvastext 45%, canvas);
+    }
   }
 
   /* Natural-height wrapper the ResizeObserver measures — must NOT be stretched
@@ -509,6 +515,7 @@
     cursor: pointer;
   }
   .close:hover {
+    background: rgba(var(--ink-rgb), 0.08);
     background: color-mix(in srgb, canvastext 8%, canvas);
     color: canvastext;
   }
@@ -557,8 +564,10 @@
     width: 56px;
     height: 56px;
     border-radius: 50%;
-    border: 2px solid color-mix(in srgb, var(--focus-ring) 60%, canvas);
-    background: color-mix(in srgb, var(--focus-ring) 12%, canvas);
+    border: 2px solid rgba(10, 132, 255, 0.6);
+    border: 2px solid color-mix(in srgb, #0a84ff 60%, canvas);
+    background: rgba(10, 132, 255, 0.12);
+    background: color-mix(in srgb, #0a84ff 12%, canvas);
     animation: breathe 5s ease-in-out infinite;
   }
   @keyframes breathe {
@@ -592,17 +601,21 @@
     color: inherit;
   }
   .primary {
-    border: 1px solid color-mix(in srgb, var(--focus-ring) 55%, canvas);
-    background: color-mix(in srgb, var(--focus-ring) 14%, canvas);
+    border: 1px solid rgba(10, 132, 255, 0.55);
+    border: 1px solid color-mix(in srgb, #0a84ff 55%, canvas);
+    background: rgba(10, 132, 255, 0.14);
+    background: color-mix(in srgb, #0a84ff 14%, canvas);
   }
   .secondary {
     border: 1px solid var(--hairline);
     background: transparent;
   }
   .primary:hover {
-    background: color-mix(in srgb, var(--focus-ring) 22%, canvas);
+    background: rgba(10, 132, 255, 0.22);
+    background: color-mix(in srgb, #0a84ff 22%, canvas);
   }
   .secondary:hover {
+    background: rgba(var(--ink-rgb), 0.06);
     background: color-mix(in srgb, canvastext 6%, canvas);
   }
   .primary:focus,
@@ -638,6 +651,7 @@
     color: canvastext;
   }
   .todo-ch {
+    color: rgba(var(--ink-rgb), 0.55);
     color: color-mix(in srgb, canvastext 55%, canvas);
   }
   /* A slip is shown live but gently: amber + wavy underline + a dot marker

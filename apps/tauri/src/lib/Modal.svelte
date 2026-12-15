@@ -96,6 +96,7 @@
     align-items: center;
     justify-content: center;
     padding: 1.5rem;
+    background: rgba(0, 0, 0, 0.48);
     background: color-mix(in srgb, #000 48%, transparent);
   }
   .dialog {
@@ -105,6 +106,7 @@
     border-radius: 14px;
     background: canvas;
     border: 1px solid var(--hairline);
+    box-shadow: 0 14px 44px rgba(0, 0, 0, 0.38);
     box-shadow: 0 14px 44px color-mix(in srgb, #000 38%, transparent);
     color: canvastext;
   }

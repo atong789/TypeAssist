@@ -145,6 +145,14 @@ fn is_first_run() -> bool {
     engine::is_first_run()
 }
 
+/// A no-prompt, instant read of the Accessibility grant, so onboarding can show
+/// "Allowed" the moment the switch is flipped instead of waiting for the next
+/// capture probe (up to one poll cycle plus the helper's start-up).
+#[tauri::command]
+fn accessibility_now() -> bool {
+    engine::accessibility_granted()
+}
+
 /// Lazily start capture on the first-run path (onboarding's permission step),
 /// then re-probe. Spawns the engine exactly once; subsequent calls just forward
 /// [`EngineControl::RestartCapture`] (the same re-arm the onboarding poll used to
@@ -1622,6 +1630,7 @@ pub fn run() {
             restart_capture,
             start_capture,
             is_first_run,
+            accessibility_now,
             request_motor_stability,
             request_practice_trend,
             open_practice,
@@ -1832,6 +1841,21 @@ pub fn run() {
                 login_item_eligible(),
             );
             tracing::info!("LOGIN_ITEM default outcome={outcome:?}");
+            // A first launch has no menu-bar habit to lean on and every window
+            // starts hidden, so a new user would see nothing but a small icon.
+            // Open the app once, on the welcome screen. Only on a first run:
+            // every later launch stays quiet in the menu bar, as before.
+            if first_run {
+                // Show only; no route event, so onboarding keeps its own focus.
+                match app.get_webview_window("main") {
+                    Some(w) => {
+                        let shown = w.show().is_ok();
+                        let focused = w.set_focus().is_ok();
+                        tracing::info!("FIRST_RUN_WINDOW shown={shown} focused={focused}");
+                    }
+                    None => tracing::warn!("FIRST_RUN_WINDOW main window not found"),
+                }
+            }
             Ok(())
         })
         .build(context)

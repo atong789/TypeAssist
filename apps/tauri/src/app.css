@@ -1,3 +1,30 @@
+/* Fallbacks for WebKit before 16.2 (plain macOS 13.0/13.1), which does not
+   know color-mix(): every colour made with it is dropped there, losing borders,
+   tints and quiet text. These plain values come FIRST so any engine that does
+   understand color-mix() takes the real declarations below. Values are the same
+   mixes worked out over white (light) and black (dark) with the accent #0a84ff;
+   every component also declares a plain line before its color-mix() line. */
+:root {
+  --ink-rgb: 0, 0, 0;
+  --link-rgb: 8, 103, 199;
+  --accent-85-rgb: 9, 112, 217;
+  --text-secondary: rgba(0, 0, 0, 0.62);
+  --hairline: rgba(0, 0, 0, 0.16);
+  --warning: #9d7620;
+  --link: #0867c7;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink-rgb: 255, 255, 255;
+    --link-rgb: 64, 159, 255;
+    --accent-85-rgb: 47, 150, 255;
+    --text-secondary: rgba(255, 255, 255, 0.62);
+    --hairline: rgba(255, 255, 255, 0.16);
+    --warning: #e9c26d;
+    --link: #409fff;
+  }
+}
+
 :root {
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
   color-scheme: light dark;
@@ -9,21 +36,29 @@
 
   /* Secondary ("quiet") text. Mixes toward the background but stays OPAQUE so
      contrast is predictable; tuned to clear WCAG AA (>=4.5:1) in light + dark. */
-  --text-secondary: color-mix(in srgb, canvastext 62%, canvas);
 
   /* Hairline separators and card borders. */
-  --hairline: color-mix(in srgb, canvastext 16%, canvas);
 
   /* Keyboard focus ring — high contrast in both light and dark mode. */
   --focus-ring: #0a84ff;
 
   /* Warning (amber) — for visible slips in measured surfaces. Never red. */
-  --warning: color-mix(in srgb, #e0a82e 70%, canvastext);
 
   /* Clickable text / links — the accent nudged toward the foreground so it
      clears WCAG AA as body text in BOTH light and dark (the bare focus-ring
      blue is too light on white). Use for in-app navigation links. */
-  --link: color-mix(in srgb, var(--focus-ring) 78%, canvastext);
+}
+
+/* The real, exact tokens. A custom property is always "valid", so these must
+   not be declared where color-mix() is unknown (WebKit < 16.2) or they would
+   beat the plain fallbacks above and fail at use. */
+@supports (color: color-mix(in srgb, red, blue)) {
+  :root {
+    --text-secondary: color-mix(in srgb, canvastext 62%, canvas);
+    --hairline: color-mix(in srgb, canvastext 16%, canvas);
+    --warning: color-mix(in srgb, #e0a82e 70%, canvastext);
+    --link: color-mix(in srgb, #0a84ff 78%, canvastext);
+  }
 }
 
 /* Keyboard focus is load-bearing for users navigating without a mouse:
@@ -73,6 +108,7 @@
   cursor: pointer;
 }
 .screen-back:hover {
+  background: rgba(var(--ink-rgb), 0.06);
   background: color-mix(in srgb, canvastext 6%, canvas);
 }
 .screen-back:focus {

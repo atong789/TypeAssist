@@ -641,13 +641,15 @@
     flex-shrink: 0;
   }
   nav button[role="tab"]:hover {
+    background: rgba(var(--ink-rgb), 0.06);
     background: color-mix(in srgb, canvastext 6%, canvas);
   }
   /* Current screen: accent-tinted fill + bold label + left accent bar. Tinted
      (not grey) so it can't read as hover; filled (not outline) so it can't read
      as the focus ring. */
   nav button[role="tab"].active {
-    background: color-mix(in srgb, var(--focus-ring) 16%, canvas);
+    background: rgba(10, 132, 255, 0.16);
+    background: color-mix(in srgb, #0a84ff 16%, canvas);
     font-weight: 600;
     box-shadow: inset 4px 0 0 0 var(--focus-ring);
   }
@@ -655,7 +657,8 @@
     color: var(--focus-ring);
   }
   nav button[role="tab"].active:hover {
-    background: color-mix(in srgb, var(--focus-ring) 22%, canvas);
+    background: rgba(10, 132, 255, 0.22);
+    background: color-mix(in srgb, #0a84ff 22%, canvas);
   }
 
   /* ---- Feedback: soft accent invitation (not a tab) -------------------- */
@@ -670,9 +673,12 @@
     margin-bottom: 0.6rem;
     font: inherit;
     font-size: 0.92rem;
-    color: color-mix(in srgb, var(--focus-ring) 85%, canvastext);
-    background: color-mix(in srgb, var(--focus-ring) 10%, canvas);
-    border: 1px solid color-mix(in srgb, var(--focus-ring) 30%, canvas);
+    color: rgb(var(--accent-85-rgb));
+    color: color-mix(in srgb, #0a84ff 85%, canvastext);
+    background: rgba(10, 132, 255, 0.1);
+    background: color-mix(in srgb, #0a84ff 10%, canvas);
+    border: 1px solid rgba(10, 132, 255, 0.3);
+    border: 1px solid color-mix(in srgb, #0a84ff 30%, canvas);
     border-radius: 9px;
     cursor: pointer;
   }
@@ -682,7 +688,8 @@
   }
   .navcta:hover,
   .navcta.active {
-    background: color-mix(in srgb, var(--focus-ring) 16%, canvas);
+    background: rgba(10, 132, 255, 0.16);
+    background: color-mix(in srgb, #0a84ff 16%, canvas);
   }
 
   /* ---- About / Privacy: tiny muted links ------------------------------- */

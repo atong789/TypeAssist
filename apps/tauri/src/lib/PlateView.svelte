@@ -55,12 +55,14 @@
     height: 4px;
     margin: 0.3rem 0;
     border-radius: 2px;
+    background: rgba(var(--ink-rgb), 0.1);
     background: color-mix(in srgb, canvastext 10%, canvas);
     overflow: hidden;
   }
   .fill {
     height: 100%;
     border-radius: 2px;
+    background: rgba(var(--ink-rgb), 0.45);
     background: color-mix(in srgb, canvastext 45%, canvas);
   }
   .note {

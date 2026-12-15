@@ -231,11 +231,11 @@
   // little data is painted neutral, never falsely "good".
   function keyStyle(key: string): string {
     if (!isLive(key)) {
-      return "background: color-mix(in srgb, canvastext 5%, canvas); color: var(--text-secondary);";
+      return "background: rgba(var(--ink-rgb), 0.05); background: color-mix(in srgb, canvastext 5%, canvas); color: var(--text-secondary);";
     }
     const i = maxRaw > 0 ? Math.min(1, rawOf(scoreByKey.get(key), lens) / maxRaw) : 0;
     const mix = 4 + i * 80; // 4%..84% of the blue accent over the background
-    return `background: color-mix(in srgb, var(--focus-ring) ${mix.toFixed(0)}%, canvas); color: canvastext;`;
+    return `background: rgba(10, 132, 255, ${(mix / 100).toFixed(2)}); background: color-mix(in srgb, #0a84ff ${mix.toFixed(0)}%, canvas); color: canvastext;`;
   }
 
   const labelOf = (key: string) => (key === SPACE ? "Space bar" : key);
@@ -965,7 +965,8 @@
     justify-content: space-between;
     gap: 0.75rem;
     padding: 0.5rem 0;
-    border-bottom: 1px solid color-mix(in srgb, var(--hairline) 60%, transparent);
+    border-bottom: 1px solid rgba(var(--ink-rgb), 0.096);
+    border-bottom: 1px solid color-mix(in srgb, color-mix(in srgb, canvastext 16%, canvas) 60%, transparent);
   }
   /* Proportional weight bar (replaces the ×N count) — same treatment as the
      menu-bar Impact list: fixed ~90px zone, the bar fills a fraction of it, in
@@ -979,6 +980,7 @@
   .wbar {
     height: 4px;
     border-radius: 2px;
+    background: rgba(var(--ink-rgb), 0.22);
     background: color-mix(in srgb, canvastext 22%, canvas);
     min-width: 0;
   }
@@ -1040,10 +1042,12 @@
     cursor: pointer;
   }
   .lens-btn.on {
-    background: color-mix(in srgb, var(--focus-ring) 16%, canvas);
+    background: rgba(10, 132, 255, 0.16);
+    background: color-mix(in srgb, #0a84ff 16%, canvas);
     color: canvastext;
   }
   .lens-btn:hover:not(.on):not(:disabled) {
+    background: rgba(var(--ink-rgb), 0.05);
     background: color-mix(in srgb, canvastext 5%, canvas);
   }
   .lens-btn:disabled {
@@ -1089,10 +1093,11 @@
     width: 64px;
     height: 6px;
     border-radius: 3px;
+    background: linear-gradient(to right, rgba(10, 132, 255, 0.04), rgba(10, 132, 255, 0.84));
     background: linear-gradient(
       to right,
-      color-mix(in srgb, var(--focus-ring) 4%, canvas),
-      color-mix(in srgb, var(--focus-ring) 84%, canvas)
+      color-mix(in srgb, #0a84ff 4%, canvas),
+      color-mix(in srgb, #0a84ff 84%, canvas)
     );
   }
   .kb-faint {

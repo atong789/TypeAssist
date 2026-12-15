@@ -280,12 +280,15 @@
     padding: 1.1rem 1.25rem;
     border: 1px solid var(--hairline);
     border-radius: 12px;
+    background: rgba(var(--ink-rgb), 0.03);
     background: color-mix(in srgb, canvastext 3%, canvas);
   }
   /* Hero card — accent-tinted, for the more inviting nudge. */
   .card-hero {
-    background: color-mix(in srgb, var(--focus-ring) 8%, canvas);
-    border-color: color-mix(in srgb, var(--focus-ring) 28%, canvas);
+    background: rgba(10, 132, 255, 0.08);
+    background: color-mix(in srgb, #0a84ff 8%, canvas);
+    border-color: rgba(10, 132, 255, 0.28);
+    border-color: color-mix(in srgb, #0a84ff 28%, canvas);
   }
   .card-label {
     margin-bottom: 0.5rem;
@@ -330,6 +333,7 @@
     padding: 0.35rem 0.55rem;
     border-radius: 7px;
     border: 1px solid var(--hairline);
+    background: rgba(var(--ink-rgb), 0.06);
     background: color-mix(in srgb, canvastext 6%, canvas);
     color: var(--text-secondary);
     white-space: nowrap;
@@ -368,8 +372,10 @@
     margin: 0.4rem 0 1rem;
     padding: 1.1rem 1.25rem;
     border-radius: 12px;
-    background: color-mix(in srgb, var(--focus-ring) 10%, canvas);
-    border: 1px solid color-mix(in srgb, var(--focus-ring) 28%, canvas);
+    background: rgba(10, 132, 255, 0.1);
+    background: color-mix(in srgb, #0a84ff 10%, canvas);
+    border: 1px solid rgba(10, 132, 255, 0.28);
+    border: 1px solid color-mix(in srgb, #0a84ff 28%, canvas);
   }
   .offer-head {
     display: flex;
@@ -412,6 +418,7 @@
     border: 1px dashed var(--hairline);
     border-radius: 8px;
     /* Slightly darker fill so the bubble reads as floating above the screen. */
+    background: rgba(var(--ink-rgb), 0.05);
     background: color-mix(in srgb, canvastext 5%, canvas);
     overflow: hidden;
   }
@@ -465,7 +472,8 @@
     font-weight: 600;
     white-space: nowrap;
     color: var(--focus-ring);
-    background: color-mix(in srgb, var(--focus-ring) 14%, canvas);
+    background: rgba(10, 132, 255, 0.14);
+    background: color-mix(in srgb, #0a84ff 14%, canvas);
   }
   .corr-preview-cap {
     margin: 0.3rem 0 0;
@@ -503,6 +511,7 @@
     border-radius: 9px;
     font-size: 0.9rem;
     color: var(--text-secondary);
+    background: rgba(var(--ink-rgb), 0.03);
     background: color-mix(in srgb, canvastext 3%, canvas);
   }
   .corr-dot {
@@ -510,6 +519,7 @@
     height: 8px;
     border-radius: 50%;
     flex-shrink: 0;
+    border: 1.5px solid rgba(var(--ink-rgb), 0.35);
     border: 1.5px solid color-mix(in srgb, canvastext 35%, canvas);
     background: transparent;
   }
@@ -531,7 +541,8 @@
     color: #fff;
   }
   .btn-primary:hover {
-    background: color-mix(in srgb, var(--focus-ring) 88%, black);
+    background: #0974e0;
+    background: color-mix(in srgb, #0a84ff 88%, black);
   }
   .btn-primary:focus,
   .offer-dismiss:focus {

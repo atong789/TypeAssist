@@ -4381,6 +4381,16 @@ pub fn spawn<R: Runtime>(
         let mut last_heartbeat_at: Option<Instant> = None;
         let mut current_capture_health: CaptureHealth = CaptureHealth::Unknown;
         let mut respawn_attempts: Vec<Instant> = Vec::new();
+        // True while there is no sidecar to read from (a respawn was refused or
+        // failed and `rx` is the old, closed receiver). A closed receiver is
+        // ALWAYS ready, and the select below is `biased` toward it, so without
+        // this flag it would starve the control channel and the watchdog: a
+        // manual RestartCapture (Reconnect, or onboarding re-probing after the
+        // permission is granted) would sit unread until the old attempt window
+        // expired by itself (measured: ~30 s on macOS 13.0 first run).
+        let mut sidecar_gone = false;
+        let mut gone_retry = tokio::time::interval(std::time::Duration::from_secs(5));
+        gone_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Last time a keystroke (Key/Backspace) arrived — drives the idle
         // line-buffer reset (desync recovery). See [`LINE_IDLE_RESET_MS`].
         let mut last_text_input_at: Instant = Instant::now();
@@ -4437,7 +4447,9 @@ pub fn spawn<R: Runtime>(
         'engine_loop: loop {
             tokio::select! {
                 biased;
-                event = rx.recv() => {
+                // While the sidecar is gone this arm is off, so control commands
+                // and the watchdog are read; the retry arm below re-spawns.
+                event = rx.recv(), if !sidecar_gone => {
                     let Some(event) = event else {
                         // rx is closed but no Terminated arm fired —
                         // sidecar dropped its stdout / event stream
@@ -4459,6 +4471,7 @@ pub fn spawn<R: Runtime>(
                         ) {
                             // A new sidecar has not reported its surface yet.
                             web_host = None;
+                            sidecar_gone = false;
                             last_heartbeat_at = Some(Instant::now());
                         } else {
                             // Respawn refused or failed — rx is still
@@ -4470,9 +4483,7 @@ pub fn spawn<R: Runtime>(
                             // releases and we can try again. The
                             // control channel stays live throughout
                             // so manual Restart capture works.
-                            tokio::time::sleep(
-                                std::time::Duration::from_secs(5),
-                            ).await;
+                            sidecar_gone = true;
                         }
                         continue;
                     };
@@ -4906,6 +4917,8 @@ pub fn spawn<R: Runtime>(
                                         record_pattern_outcome(&mut word_patterns, &mut funnel, OutcomeEvent::Undone, &lc.typed, &lc.target, now_ms());
                                     }
                                     tracing::info!("CORRECTION_UNDONE after_len={}", lc.after_len);
+                                    // Bringing the word back is deliberate: it may count again.
+                                    ledger.set_bubble_offered(&lc.typed, false);
                                     // The bubble shows the revert direction.
                                     let _ = app_handle.emit(
                                         EVT_CORRECTION_APPLIED,
@@ -5876,6 +5889,8 @@ pub fn spawn<R: Runtime>(
                                                             timestamp_ms,
                                                         );
                                                         tally.add_bubble_shown();
+                                                        // A word it was offered for never counts toward learning it.
+                                                        ledger.set_bubble_offered(&ps.typed, true);
                                                         if ps.span_edit.is_some() {
                                                             bubbles.drift.note_offered();
                                                         } else {
@@ -6057,6 +6072,7 @@ pub fn spawn<R: Runtime>(
                     ) {
                         // A new sidecar has not reported its surface yet.
                         web_host = None;
+                        sidecar_gone = false;
                         // Reset heartbeat clock so the watchdog
                         // doesn't immediately fire on staleness while
                         // the new sidecar is booting.
@@ -6073,12 +6089,25 @@ pub fn spawn<R: Runtime>(
                             "sidecar respawn unavailable — capture is terminal Stopped \
                              until manual Restart capture"
                         );
-                        tokio::time::sleep(
-                            std::time::Duration::from_secs(5),
-                        ).await;
+                        sidecar_gone = true;
                     }
                 }
                 _ => {}
+                    }
+                }
+                _ = gone_retry.tick(), if sidecar_gone => {
+                    // Every 5 s while the sidecar is gone: try again. The attempt
+                    // window still limits a crash loop; it just no longer blocks
+                    // the control channel while it waits.
+                    if try_hard_restart(
+                        &app_handle,
+                        &mut rx,
+                        &mut sidecar_child,
+                        &mut respawn_attempts,
+                    ) {
+                        sidecar_gone = false;
+                        web_host = None;
+                        last_heartbeat_at = Some(Instant::now());
                     }
                 }
                 cmd = control_rx.recv() => {
@@ -6213,7 +6242,20 @@ pub fn spawn<R: Runtime>(
                             // alive but tap stuck. Soft is enough.
                             const RESTART_LINE: &[u8] =
                                 b"{\"type\":\"restart_tap\"}\n";
-                            match sidecar_child.write(RESTART_LINE) {
+                            // With no sidecar a write to its pipe can still
+                            // "succeed" and would only log a soft restart that
+                            // goes nowhere: go straight to a hard restart.
+                            let soft = if sidecar_gone {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::NotConnected,
+                                    "sidecar is gone",
+                                ))
+                            } else {
+                                sidecar_child
+                                    .write(RESTART_LINE)
+                                    .map_err(|e| std::io::Error::other(e.to_string()))
+                            };
+                            match soft {
                                 Ok(_) => {
                                     tracing::info!(
                                         "soft capture restart requested"
@@ -6242,6 +6284,7 @@ pub fn spawn<R: Runtime>(
                                     ) {
                                         // A new sidecar has not reported its surface yet.
                                         web_host = None;
+                                        sidecar_gone = false;
                                         last_heartbeat_at = Some(Instant::now());
                                     }
                                 }
@@ -6915,6 +6958,7 @@ pub fn spawn<R: Runtime>(
                         ) {
                             // A new sidecar has not reported its surface yet.
                             web_host = None;
+                            sidecar_gone = false;
                             last_heartbeat_at = Some(Instant::now());
                         }
                     }
