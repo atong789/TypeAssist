@@ -1802,8 +1802,14 @@ pub fn run() {
                         show_sug(&h_sug);
                     });
                 let h_app = handle.clone();
+                let show_app = show_cue.clone();
                 app.handle()
-                    .listen(engine::EVT_CORRECTION_APPLIED, move |_| show_cue(&h_app));
+                    .listen(engine::EVT_CORRECTION_APPLIED, move |_| show_app(&h_app));
+                // A refused accept is shown too ("Couldn't place that fix"), even if the
+                // bubble had already hidden by the time the helper answered.
+                let h_ref = handle.clone();
+                app.handle()
+                    .listen(engine::EVT_CORRECTION_REFUSED, move |_| show_cue(&h_ref));
             }
 
             // First-run gate: on a fresh install (no learning data, no

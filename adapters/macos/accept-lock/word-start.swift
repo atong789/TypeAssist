@@ -22,13 +22,19 @@ final class Field {
     var screen = ""
     var engine = ""
     let blind: Bool
+    /// The caret can't be read right now (a busy app): every read returns nothing.
+    var unreadable = false
+    /// The next N reads fail, then the field answers again.
+    var flakyReads = 0
     var g: AcceptGuard!
 
     init(blind: Bool = false) {
         self.blind = blind
         g = AcceptGuard(
             readCaret: { [unowned self] in
-                self.blind ? nil : .init(element: element, location: self.screen.count, selectionLength: 0)
+                if self.blind || self.unreadable { return nil }
+                if self.flakyReads > 0 { self.flakyReads -= 1; return nil }
+                return .init(element: element, location: self.screen.count, selectionLength: 0)
             },
             secondsSinceKeyDown: { 10 }, frontPid: { 1 })
         g.caretRelocated(); wait(0.1)
@@ -50,6 +56,13 @@ final class Field {
     func forwardDelete() { key(117); wait(0.09) }
     func returnKey() { screen.append("\n"); engine = ""; key(36); wait(0.09) }
     func click() { engine = ""; g.caretRelocated(); wait(0.1) }
+    /// Type `s`, but the caret can't be read for the next `window` seconds, so the
+    /// word start measured after the space is missed.
+    func typeUnreadable(_ s: String, window: Double = 0.4) {
+        unreadable = true
+        type(s); wait(window)
+        unreadable = false
+    }
 
     /// Shift on the bubble for the word just sealed, exactly as the engine asks.
     @discardableResult
@@ -57,7 +70,12 @@ final class Field {
         precondition(engine.hasSuffix(" "), "no sealed word")
         let word = engine.dropLast().split(separator: " ", omittingEmptySubsequences: false).last!
         let delete = word.count + 1
-        let d = g.checkAccept(delete: delete, expected: delete, alternate: target.count + 1)
+        // The shipped path: the check with its retries, waited on like the helper does.
+        var answer: AcceptGuard.Decision?
+        g.checkAcceptRetrying(delete: delete, expected: delete, alternate: target.count + 1) { answer = $0 }
+        let deadline = CFAbsoluteTimeGetCurrent() + 1.0
+        while answer == nil && CFAbsoluteTimeGetCurrent() < deadline { wait(0.01) }
+        let d = answer ?? .abort(reason: "no answer")
         let n: Int
         switch d {
         case .inject(let k, _), .unverified(let k, _): n = k
@@ -123,7 +141,30 @@ do { let f = Field(); f.type("bac"); f.forwardDelete(); f.type("j "); refuses(f,
 do { let f = Field(); f.type("bacn "); f.back(2); f.type("n "); f.screen.removeLast(5); f.screen += "bacon "
      refuses(f, "rewound start, app rewrote the word longer: exact match only") }
 do { let f = Field(); f.type("bacj "); f.back(2); f.screen = "X" + f.screen; f.type("j "); refuses(f, "earlier text changed length under a rewound start") }
-do { let f = Field(); f.type("im bacj ", gap: 0.004); wait(0.3); f.back(2); f.type("j "); refuses(f, "word start never measured (typed too fast)") }
+do { let f = Field(); f.engine = ""; f.g.caretRelocated()   // a click, typing before its start can be measured
+     f.type("im bacj ", gap: 0.004); wait(0.3); f.back(2); f.type("j "); refuses(f, "word start never measured, nothing earlier to work from (typed too fast after a click)") }
+
+print("-- a missed word start is worked out from an earlier one (exact only)")
+do { let f = Field(); f.type("ok "); f.typeUnreadable("x "); f.type("bacj ")
+     applies(f, "back", "go ok x back ", "one start missed: earlier start + keys counted") }
+do { let f = Field(); f.type("im bacj ", gap: 0.004); wait(0.3); f.back(2); f.type("j ")
+     applies(f, "back", "go im back ", "starts missed (typed too fast), worked out from the first") }
+do { let f = Field(); f.type("ok"); f.unreadable = true; f.returnKey(); wait(0.4); f.unreadable = false; f.type("bacj ")
+     let d = f.accept("zzzzz"); let aborted: Bool = { if case .abort = d { return true } else { return false } }()
+     check(aborted, "never worked out across a Return", "\(d)") }
+do { let f = Field(); f.type("ok "); f.typeUnreadable("x "); f.type("bacj ")
+     f.screen = "go okay x bacj "   // a host rewrite behind our back, two letters longer
+     let before = f.screen
+     let d = f.accept("backin")    // chosen so a host-rewrite adjustment WOULD match
+     let aborted: Bool = { if case .abort = d { return true } else { return false } }()
+     check(aborted && f.screen == before, "a worked-out start never takes a host-rewrite adjustment", "\(d), screen \(f.screen.debugDescription)") }
+
+print("-- a read that fails is looked at again")
+do { let f = Field(); f.type("bacj "); f.flakyReads = 1; applies(f, "back", "go back ", "one failed caret read, then fine") }
+do { let f = Field(); f.type("bacj "); f.flakyReads = 2; applies(f, "back", "go back ", "two failed caret reads, then fine") }
+do { let f = Field(); f.type("bacj "); f.unreadable = true
+     let d = f.accept("back"); let aborted: Bool = { if case .abort = d { return true } else { return false } }()
+     check(aborted && f.screen == "go bacj ", "a field that never answers is still refused", "\(d), screen \(f.screen.debugDescription)") }
 
 print("-- caret-blind field (unchanged)")
 do { let f = Field(blind: true); f.type("bacj abc"); f.back(5); f.type("j "); applies(f, "back", "go back ", "the real workflow, unmeasured") }
