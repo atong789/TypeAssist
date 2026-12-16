@@ -26,6 +26,8 @@ mod progress_glance;
 mod finger_speed;
 mod progress_story;
 mod progress_view;
+#[cfg(test)]
+mod progress_rich_lock;
 mod progress_reads;
 mod teach;
 mod resolution_diary;

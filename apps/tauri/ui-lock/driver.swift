@@ -199,7 +199,10 @@ func writeFixture(_ dir: URL, broken: String) throws {
     }
     var patterns = [pattern("teh", "the", 30), pattern("freind", "friend", 25)]   // letter order: e+h, i+e
     let fewWords = ["quiet", "s_words"].contains(broken)
-    if broken != "pattern" && !fewWords { patterns.append(pattern("wprd", "word", 20)) }
+    if !["pattern", "s_rich_pattern"].contains(broken) && !fewWords { patterns.append(pattern("wprd", "word", 20)) }
+    // The one made-up pass that puts a finger word on the screen, so the lock's
+    // finger scan has something to catch.
+    if broken == "s_rich_finger" { patterns.append(pattern("thumb", "thumbs", 40)) }
     // Enough more of each kind that both lists run past the bottom of the window.
     // The last of each (jsut, amd) has the lowest weight, so it is listed last.
     // Story passes: the h key is in seven letter-order words (one more than a
@@ -221,7 +224,7 @@ func writeFixture(_ dir: URL, broken: String) throws {
     }
     // This week (today and six days back): 6,501 words, 65 letter-order and 330
     // other slips → 94%, 99.0%, 94.9%; today alone is 1,101 words.
-    var days = [row(0, broken == "words" ? 1102 : 1101, 11, 60)]
+    var days = [row(0, ["words", "s_rich_words"].contains(broken) ? 1102 : 1101, 11, 60)]
     for back in 1...5 { days.append(row(back, 900, 9, 45)) }
     // A far worse day just outside both weeks. Moved inside, every number shifts.
     days.append(broken == "window" ? row(6, 500, 200, 200) : row(6, 900, 9, 45))
@@ -289,10 +292,10 @@ func writeFixture(_ dir: URL, broken: String) throws {
             ["rule_id": $0, "first_earned_at": then, "seen_at": then] as [String: Any] }])
     }
     // The insight passes also have Corrections on, so its checkmark is in the menu.
-    if ["insight", "sentence", "seenfirst", "unshown", "longest"].contains(broken) {
+    if ["insight", "sentence", "seenfirst", "unshown", "longest", "rich_insight", "demo_rich"].contains(broken) {
         try put("allow_list.json", ["version": 1, "correction_enabled": true, "patterns": [String]()])
     }
-    if ["insight", "sentence", "seenfirst", "unshown", "noisy", "story", "storyprobe", "q_over", "s_drill", "s_trend", "s_plate", "s_words"].contains(broken) || speedPlan[broken] != nil {
+    if ["insight", "sentence", "seenfirst", "unshown", "noisy", "rich_insight", "demo_rich", "story", "storyprobe", "q_over", "s_drill", "s_trend", "s_plate", "s_words"].contains(broken) || speedPlan[broken] != nil {
         let extra = broken == "sentence" ? 1 : 0
         try ledger([:], ["words": 4000, "slips": 120 + extra, "coord": 5, "precis": 115 + extra])
         // As if both had been marked before ever being on screen, or the second
@@ -484,6 +487,141 @@ func insightLock(_ expected: String) -> Never {
 if ["insight", "sentence", "seenfirst", "unshown"].contains(mode) { insightLock(first) }
 if mode == "longest" { insightLock(longest) }
 
+
+// -- the richer view ---------------------------------------------------------
+/// The two-tab Statistics / Impact report, shown in the dropdown by a build made
+/// with VITE_PROGRESS_RICH_PREVIEW=1 (a stand-in until the switch exists). Its
+/// own wording: "Slip rate", never the calm card's "Accuracy".
+/// `rich`: the report on the made-up week. `rich_insight`: with the insight line.
+/// `s_rich_*`: changed data must come out RED. `demo_rich`: leave it open for a person.
+func fingerWords(_ s: String) -> [String] {
+    let bad: Set<String> = ["finger", "fingers", "thumb", "thumbs", "pinky", "pinkie", "hand", "hands", "index", "ring"]
+    return s.lowercased().split(whereSeparator: { !($0.isLetter || $0 == "-") }).map(String.init).filter { bad.contains($0) }
+}
+func richLock() -> Never {
+    func open() -> AXUIElement? {
+        guard app.menu("Progress") else { return nil }
+        return until(8, { app.window(width: 380...420) })
+    }
+    guard let w = open() else { check(false, "menu-bar ▸ Progress opens the dropdown"); finish(1) }
+    check(true, "menu-bar ▸ Progress opens the dropdown")
+    if mode == "demo_rich" {
+        print("READY: the richer view is open on made-up data. Use the menu-bar icon ▸ Progress. This copy closes itself in 25 minutes.")
+        wait(1500); finish(0)
+    }
+    // The richer view says "Slip rate"; the calm card says "Accuracy". Wait for either, so a
+    // build that still shows the card fails here, on screen, instead of timing out.
+    _ = until(10, { let t = screenText(w); return t.contains("Slip rate") || t.contains("Accuracy") ? true : nil })
+    func text(_ x: AXUIElement) -> String { packed(screenText(x)) }
+    func says(_ x: AXUIElement, _ t: String) -> Bool { until(4, { text(x).contains(packed(t)) ? true : nil }) != nil }
+    func press(_ x: AXUIElement, _ t: String) -> Bool {
+        guard let n = find(x, where: { $0 == t || $0.hasPrefix("\(t) ") || $0.hasPrefix("\(t),") }) else { return false }
+        return app.press(n)
+    }
+    func focused() -> String {
+        guard let f = attr(app.ax, kAXFocusedUIElementAttribute) else { return "" }
+        let e = f as! AXUIElement
+        return [str(e, kAXRoleAttribute), str(e, kAXTitleAttribute), str(e, kAXDescriptionAttribute)].joined(separator: " ")
+    }
+    var seen: [String] = []      // every screen's text, for the finger scan
+    func remember(_ x: AXUIElement) { seen.append(screenText(x)) }
+
+    // The window and its wording.
+    let size = frame(w)!.size
+    check(size.width == 400 && abs(size.height - 600) <= 1, "the window is still 400×600", "\(size)")
+    check(says(w, "Slip rate") && says(w, "Words") && says(w, "What the slip rate is made of"),
+          "the report's own wording: Slip rate, Words, what the slip rate is made of", screenText(w))
+    check(!text(w).contains("Accuracy") && !text(w).contains(packed("words with no corrected slip")),
+          "...and not the calm card's Accuracy", screenText(w))
+    let dates = DateFormatter(); dates.dateFormat = "EEEE, d MMMM"
+    check(says(w, "Progress") && says(w, dates.string(from: Date())), "header: Progress and today's date", screenText(w))
+    // Today's made-up numbers: 1,101 words, 11 letter-order and 60 other slips.
+    check(says(w, "1,101") && says(w, "6.4%") && says(w, "1.0%") && says(w, "5.4%"),
+          "today: 1,101 words, slip rate 6.4% = Coordination 1.0% + Precision 5.4%", screenText(w))
+    check(says(w, "Words — last 7 days"), "the last seven days of words", screenText(w))
+    check(["Statistics", "Impact"].allSatisfy { t in find(w, where: { $0 == t }) != nil }, "two tabs: Statistics and Impact", screenText(w))
+    check(until(3, { focused().contains("Statistics") ? true : nil }) != nil, "opening lands focus on the Statistics tab", focused())
+    remember(w)
+    // The insight line, on this first open (a sentence is marked shown once it has been on screen).
+    if mode == "rich_insight" {
+        check(says(w, first), "the insight line is on the richer view", screenText(w))
+        check(find(w, role: kAXStaticTextRole, where: { $0.lowercased() == "new" }) != nil, "...marked new", screenText(w))
+        if let sentence = find(w, where: { $0.contains("A first read of the last 28 complete days") }).flatMap({ frame($0.element) }),
+           let tab = find(w, where: { $0 == "Statistics" }).flatMap({ frame($0.element) }) {
+            check(sentence.maxY <= tab.minY, "...above the tabs", "\(sentence) \(tab)")
+        } else { check(false, "the sentence and the tabs can be located", screenText(w)) }
+        check(until(4, { dotLit() ? nil : true }) != nil, "opening it puts the dot out", app.statusItem())
+        check(until(4, { shownRules(dataDir) == ["first_read"] ? true : nil }) != nil, "only that sentence is marked shown", "\(shownRules(dataDir))")
+    } else {
+        // Nothing earned: no sentence and no marker, and no room kept for one.
+        check(find(w, role: kAXStaticTextRole, where: { $0.lowercased() == "new" }) == nil, "silent: no marker", screenText(w))
+        check(!text(w).contains(packed("complete days")), "silent: no insight sentence", screenText(w))
+    }
+
+    // Every control is at least 44 tall (a key is as wide as ten fit in a row).
+    let controls = nodes(w).filter { [kAXButtonRole, kAXRadioButtonRole, kAXCheckBoxRole].contains($0.role) }
+    let small = controls.filter { n in (frame(n.element).map { $0.height < 43.5 } ?? true) }
+    check(!controls.isEmpty && small.isEmpty, "every control is at least 44 tall", "\(small.map { $0.texts })")
+    if let close = find(w, role: kAXButtonRole, where: { $0 == "Close progress" }).flatMap({ frame($0.element) }) {
+        check(close.width >= 43.5 && close.height >= 43.5, "the close button is at least 44×44", "\(close)")
+    } else { check(false, "the close button can be found", screenText(w)) }
+
+    // Tabs: arrows move focus, they do not switch; Enter switches.
+    app.key(124)
+    check(until(3, { focused().contains("Impact") ? true : nil }) != nil, "→ moves focus to the Impact tab", focused())
+    check(says(w, "What the slip rate is made of") && !text(w).contains(packed("What’s behind your slip rate")),
+          "...without switching what is shown", screenText(w))
+    app.key(36, "\r")
+    check(says(w, "What’s behind your slip rate"), "Enter switches to Impact", screenText(w))
+    // Impact: the top five of each, and the way to the full list.
+    check(says(w, "Your top 5 of each") && says(w, "right keys, right order") && says(w, "right key, clean hit"),
+          "Impact: top 5 of each kind", screenText(w))
+    check(["teh", "the", "freind", "friend"].allSatisfy { says(w, $0) }, "...with the corrections themselves", screenText(w))
+    if mode == "s_rich_pattern" || mode == "rich" || mode == "rich_insight" || mode == "s_rich_words" || mode == "s_rich_finger" {
+        check(says(w, "wprd"), "...including every made-up pair (wprd → word)", screenText(w))
+    }
+    check(find(w, role: kAXButtonRole, where: { $0.contains("See the full list in the app") }) != nil, "...and the link to the full list in the app", screenText(w))
+    remember(w)
+    app.key(18, "1")
+    check(says(w, "What the slip rate is made of"), "1 goes back to Statistics", screenText(w))
+
+    // The per-key drill-down.
+    for (row, line) in [("Coordination", "letter-order slips"), ("Precision", "other-key slips")] {
+        guard find(w, role: kAXButtonRole, where: { $0.hasPrefix("\(row), ") }) != nil, press(w, "\(row),") else {
+            check(false, "the \(row) row opens the per-key keyboard", screenText(w)); continue
+        }
+        // (The colour legend is decorative, hidden from accessibility; its words are read from the source.)
+        check(says(w, "by key") && says(w, "Back to statistics"),
+              "\(row): the keyboard opens, titled by key, with a way back", screenText(w))
+        let keys = "qwertyuiopasdfghjklzxcvbnm".filter { l in find(w, where: { $0.hasPrefix("\(l) · ") }) != nil }
+        check(keys.count == 26, "...26 keys on the board", "\(keys.count): \(screenText(w).prefix(300))")
+        check(says(w, "cluster on") || says(w, "steady across every key") || says(w, "Not enough typing yet"),
+              "...and one plain line about where \(line) cluster", screenText(w))
+        check(until(3, { focused().contains("Back") ? true : nil }) != nil, "...focus lands on Back", focused())
+        remember(w)
+        app.key(53)
+        check(says(w, "What the slip rate is made of") && until(3, { focused().contains(row) ? true : nil }) != nil,
+              "Esc goes back to Statistics with focus on the \(row) row", focused())
+    }
+
+    // Tab wraps inside the window and never leaves it.
+    var stops: [String] = []
+    for _ in 0..<24 { app.key(48); stops.append(focused()) }
+    check(!stops.contains(""), "Tab never drops focus out of the window", "\(stops)")
+    check(Set(stops).count < stops.count, "...and wraps back round", "\(stops)")
+
+    // Nothing about fingers or hands, anywhere the report goes.
+    let found = fingerWords(seen.joined(separator: " "))
+    check(fingerWords("left thumb and a pinky") == ["thumb", "pinky"], "the finger scan itself can fail (it catches a thumb and a pinky)")
+    check(found.isEmpty, "no finger or hand wording on any screen of the report", "\(found)")
+
+    // Esc closes.
+    app.key(53)
+    check(until(4, { app.window(width: 380...420) == nil ? true : nil }) != nil, "Esc closes the dropdown")
+
+    print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))")
+    finish(failures == 0 ? 0 : 1)
+}
 
 // -- the sections beneath the keyboard ---------------------------------------
 /// "Your most-slipped words", "What I'm noticing", "Your recovery" and "What I've
@@ -885,6 +1023,7 @@ func cleanLock(carry: Bool) throws -> Never {
 }
 if mode == "clean" || mode == "s_carry" { try cleanLock(carry: mode == "s_carry") }
 if let plan = speedPlan[mode] { speedLock(plan) }
+if mode.hasPrefix("rich") || mode.hasPrefix("s_rich") || mode == "demo_rich" { richLock() }
 if mode == "quiet" || mode == "q_over" || mode.hasPrefix("story") || mode.hasPrefix("s_") { storyLock() }
 
 // -- the dropdown ------------------------------------------------------------
