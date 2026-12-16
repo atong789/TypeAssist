@@ -9,11 +9,17 @@
 #   ./run.sh --sabotage [APP]   changed data must come out RED
 #   ./run.sh --probe [APP]      also print what the screens expose
 #   ./run.sh --build [APP]      prepare the copy and compile; open nothing
+#   ./run.sh --rich [APP]       the richer report (APP must be a build made with
+#                               VITE_PROGRESS_RICH_PREVIEW=1); --rich --sabotage must be RED
+#   ./run.sh --demo-rich [APP]  leave the richer report open on made-up data for a person
 #   ./run.sh --pass=NAME [APP]  one pass only, while fixing
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 mode=green
 case "${1:-}" in
+    --rich) mode=rich; shift
+        case "${1:-}" in --sabotage) mode=richsab; shift ;; esac ;;
+    --demo-rich) mode=demo; shift ;;
     --sabotage|--probe|--build) mode=${1#--}; shift ;;
     --pass=*) mode=one; one=${1#--pass=}; shift ;;
 esac
@@ -72,6 +78,21 @@ case $mode in
             echo "===== pass: $name"
             pass $fixture || status=1
         done ;;
+    rich)
+        status=0
+        for fixture in rich rich_insight; do
+            echo "===== pass: the richer report ($fixture)"
+            pass $fixture || status=1
+        done ;;
+    richsab)
+        status=0
+        for broken in s_rich_words s_rich_pattern s_rich_finger; do
+            echo "===== data changed: $broken (must be RED)"
+            pass $broken; got=$?
+            [ $got = 1 ] || { echo "NOT RED (exit $got): $broken"; status=1; }
+        done
+        [ $status = 0 ] && echo "RICH LOCK SABOTAGE: every change was caught" ;;
+    demo) pass demo_rich; status=$? ;;
     probe) pass probe; status=$? ;;
     one) pass "$one"; status=$? ;;
     sabotage)
