@@ -143,10 +143,20 @@ let edited = text(); d = guardUnderTest.checkRevert(delete: 6); perform(d, "zzqx
 expect("revert after a change aborts", d == .abort(reason: "length_changed") && text() == edited,
        "\(d) → \(text().debugDescription)")
 
-// The next letter beats the baseline read: no baseline, never a wrong one.
+// The next letter beats the baseline read: the start is worked out from the
+// earlier measured one and the keys counted since, and the live caret must still
+// agree exactly (no host-rewrite adjustment is allowed on a worked-out start).
 fresh(); type("No zzqxv ", gap: 0.005); wait(0.3)
 d = guardUnderTest.checkAccept(delete: 6, expected: 6, alternate: 6)
-expect("fast typing aborts", d == .abort(reason: "no_baseline"), "\(d)")
+expect("fast typing is worked out from the earlier start", d == .inject(delete: 6, adjusted: false), "\(d)")
+
+// Nothing earlier measured either (typing starts before any start can be read):
+// no baseline, never a wrong one.
+AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, "" as CFString); wait(0.2)
+guardUnderTest.caretRelocated()
+type("No zzqxv ", gap: 0.005); wait(0.3)
+d = guardUnderTest.checkAccept(delete: 6, expected: 6, alternate: 6)
+expect("fast typing with nothing earlier measured aborts", d == .abort(reason: "no_baseline"), "\(d)")
 
 // A selection must abort.
 fresh(); type("No zzqxv "); hostRewrite(3, 0, "", caret: 9)

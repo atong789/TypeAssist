@@ -61,26 +61,27 @@ final class EventTap {
     /// BEFORE the keys are posted, so the engine is ready for their echo.
     private func perform(
         id: UInt32, replacement: String, requested: Int,
-        check: () -> AcceptGuard.Decision
+        check: (@escaping (AcceptGuard.Decision) -> Void) -> Void
     ) {
         // Web fields vend unreliable caret positions and the check is only proven
         // on native ones: they keep the unchecked behaviour, reported as such.
-        let decision: AcceptGuard.Decision
         let isWeb = Accessibility.isWebHost()
-        decision = isWeb ? .inject(delete: requested, adjusted: false) : check()
-        switch decision {
-        case .abort(let reason):
-            bridge.emit(.injectResult(id: id, status: "aborted", deleted: 0, reason: reason))
-        case .unverified(let delete, let reason):
-            bridge.emit(.injectResult(id: id, status: "unverified", deleted: delete, reason: reason))
-            acceptGuard.willInject(delete: delete, replacement: replacement)
-            Accessibility.injectCorrection(deleteCount: delete, replacement: replacement)
-        case .inject(let delete, let adjusted):
-            let status = isWeb ? "unverified" : (adjusted ? "adjusted" : "applied")
-            bridge.emit(.injectResult(id: id, status: status, deleted: delete, reason: nil))
-            acceptGuard.willInject(delete: delete, replacement: replacement)
-            Accessibility.injectCorrection(deleteCount: delete, replacement: replacement)
+        let finish: (AcceptGuard.Decision) -> Void = { [self] decision in
+            switch decision {
+            case .abort(let reason):
+                bridge.emit(.injectResult(id: id, status: "aborted", deleted: 0, reason: reason))
+            case .unverified(let delete, let reason):
+                bridge.emit(.injectResult(id: id, status: "unverified", deleted: delete, reason: reason))
+                acceptGuard.willInject(delete: delete, replacement: replacement)
+                Accessibility.injectCorrection(deleteCount: delete, replacement: replacement)
+            case .inject(let delete, let adjusted):
+                let status = isWeb ? "unverified" : (adjusted ? "adjusted" : "applied")
+                bridge.emit(.injectResult(id: id, status: status, deleted: delete, reason: nil))
+                acceptGuard.willInject(delete: delete, replacement: replacement)
+                Accessibility.injectCorrection(deleteCount: delete, replacement: replacement)
+            }
         }
+        if isWeb { finish(.inject(delete: requested, adjusted: false)) } else { check(finish) }
     }
 
     init(bridge: Bridge, secureMonitor: SecureFieldMonitor) {
@@ -123,13 +124,14 @@ final class EventTap {
     func handleCommand(_ command: OutboundCommand) {
         switch command {
         case .injectChecked(let id, let delete, let replacement, let expected, let alternate, let spanEdit):
-            perform(id: id, replacement: replacement, requested: delete) {
-                acceptGuard.checkAccept(
-                    delete: delete, expected: expected, alternate: alternate, spanEdit: spanEdit)
+            perform(id: id, replacement: replacement, requested: delete) { done in
+                acceptGuard.checkAcceptRetrying(
+                    delete: delete, expected: expected, alternate: alternate, spanEdit: spanEdit,
+                    done: done)
             }
         case .injectRevert(let id, let delete, let replacement):
-            perform(id: id, replacement: replacement, requested: delete) {
-                acceptGuard.checkRevert(delete: delete)
+            perform(id: id, replacement: replacement, requested: delete) { done in
+                done(acceptGuard.checkRevert(delete: delete))
             }
         case .injectAnchored(let left, let deleteCount, let replacement, let right):
             Accessibility.injectAnchored(

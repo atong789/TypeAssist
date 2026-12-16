@@ -237,8 +237,7 @@ final class AcceptGuard {
         // Sealed by a space ⇒ the word's baseline is the one before that space;
         // sealed by punctuation ⇒ no new word has started.
         let index = words.count - (lastKeyWasSpace ? 2 : 1)
-        let word: WordStart? = index >= 0 ? words[index] : nil
-        guard let word = word, let base = word.caret else {
+        guard index >= 0, let start = startOf(index) else {
             // No baseline. If the surface has never shown a caret (this read is empty
             // too) there is nothing to measure: use the engine's count, but never for
             // a re-split. A readable caret with no baseline still aborts.
@@ -248,15 +247,77 @@ final class AcceptGuard {
             }
             return .abort(reason: "no_baseline")
         }
+        let word = words[index]
+        let base = start.caret
         guard let caret = readCaret() else { return .abort(reason: "caret_unreadable") }
         guard CFEqual(caret.element, base.element) else { return .abort(reason: "field_changed") }
         guard caret.selectionLength == 0 else { return .abort(reason: "selection") }
         let onScreen = caret.location - base.location
         if onScreen == expected { return .inject(delete: delete, adjusted: false) }
         let adjusted = delete + (alternate - expected)
-        let exactOnly = word.rewound   // LOCK:strict
+        // A worked-out start (below) has not been measured, so it never takes a
+        // host-rewrite adjustment: the length must match exactly or nothing is deleted.
+        let exactOnly = word.rewound || start.derived   // LOCK:strict
         if !exactOnly && onScreen == alternate && adjusted >= 0 { return .inject(delete: adjusted, adjusted: true) }
         return .abort(reason: "length_changed")
+    }
+
+    /// Earlier starts this far back can stand in for a missed one.
+    static let maxFallbackHops = 4
+
+    /// Where `words[index]` begins. Normally the caret measured there. When that
+    /// read was missed (the sample is dropped if a key lands within ~55 ms of the
+    /// space, or if the two reads disagree) it is worked out from the nearest
+    /// measured earlier start plus the keys counted in each word since, plus one
+    /// space each. Never across a Return, Tab or click, an erased-back word, or
+    /// more than `maxFallbackHops` words. The live caret still has to agree at
+    /// accept time, and a worked-out start allows no adjustment (see `exactOnly`),
+    /// so a wrong sum can only refuse, never delete.
+    private func startOf(_ index: Int) -> (caret: Caret, derived: Bool)? {
+        guard index >= 0, index < words.count else { return nil }
+        if let c = words[index].caret { return (c, false) }
+        var offset = 0
+        var j = index - 1
+        var hops = 0
+        while j >= 0 && hops < Self.maxFallbackHops {
+            if words[j + 1].floor { return nil }          // LOCK:break
+            if words[j].rewound { return nil }
+            offset += words[j].typed + 1
+            if let c = words[j].caret {
+                return (Caret(element: c.element, location: c.location + offset, selectionLength: 0), true)
+            }
+            j -= 1
+            hops += 1
+        }
+        return nil
+    }
+
+    /// Reads that fail or see another element can be a passing glitch (a busy app).
+    static let retryableReasons: Set<String> = ["caret_unreadable", "field_changed"]
+    /// Seconds before each further look. The decision itself is unchanged.
+    static let acceptRetryDelays: [Double] = [0.04, 0.08]
+
+    /// `checkAccept`, given a couple more looks when the only trouble is a read that
+    /// failed. Anything else (length, selection, no baseline) is final at once, and a
+    /// key typed while waiting ends it: the caret has moved on.
+    func checkAcceptRetrying(
+        delete: Int, expected: Int, alternate: Int, spanEdit: Bool = false,
+        attempt: Int = 0, generationAtStart: Int? = nil,
+        done: @escaping (Decision) -> Void
+    ) {
+        let started = generationAtStart ?? generation
+        if generation != started { return done(.abort(reason: "typed_during_check")) }
+        let d = checkAccept(delete: delete, expected: expected, alternate: alternate, spanEdit: spanEdit)
+        if case .abort(let reason) = d, Self.retryableReasons.contains(reason),
+           attempt < Self.acceptRetryDelays.count {   // LOCK:retry
+            after(Self.acceptRetryDelays[attempt]) {
+                self.checkAcceptRetrying(
+                    delete: delete, expected: expected, alternate: alternate, spanEdit: spanEdit,
+                    attempt: attempt + 1, generationAtStart: started, done: done)
+            }
+            return
+        }
+        done(d)
     }
 
     /// The Esc revert: the caret must still be exactly where our fix left it.

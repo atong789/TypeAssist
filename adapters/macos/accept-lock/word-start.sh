@@ -46,5 +46,8 @@ PY
 }
 broken "Backspace never rewinds over a space" 'words.removeLast()   // LOCK:rewind' '_ = 0'
 broken "Backspace ignores the typed count" 'if last.typed > 0 {' 'if false {'
-broken "a rewound start accepts a host-rewrite adjustment" 'let exactOnly = word.rewound   // LOCK:strict' 'let exactOnly = false'
+broken "a rewound start accepts a host-rewrite adjustment" 'let exactOnly = word.rewound || start.derived   // LOCK:strict' 'let exactOnly = start.derived'
+broken "no working out of a missed start" 'if let c = words[j].caret {' 'if false, let c = words[j].caret {'
+broken "a worked-out start accepts a host-rewrite adjustment" 'let exactOnly = word.rewound || start.derived   // LOCK:strict' 'let exactOnly = word.rewound'
+broken "no second look at a failed read" 'attempt < Self.acceptRetryDelays.count {   // LOCK:retry' 'false {'
 exit $status

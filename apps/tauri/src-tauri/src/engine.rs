@@ -231,6 +231,25 @@ pub const EVT_CORRECTION_APPLIED: &str = "corrections://applied";
 /// went off, or it timed out. Tells the bubble to hide immediately, so a visible
 /// bubble always means Shift will work (no "dead bubble"). No payload.
 pub const EVT_CORRECTION_DISMISSED: &str = "corrections://dismissed";
+/// An accept the engine or the helper refused: nothing was changed. The bubble
+/// says so ("Couldn't place that fix") instead of vanishing as if it were ignored.
+/// Carries only a fixed label for why, never text.
+pub const EVT_CORRECTION_REFUSED: &str = "corrections://refused";
+
+#[derive(Serialize, Clone)]
+struct CorrectionRefusedEvent {
+    reason: String,
+}
+
+/// Tell the bubble an accept was refused and nothing changed (fail loud).
+fn emit_accept_refused<R: Runtime>(app: &AppHandle<R>, reason: &str) {
+    let _ = app.emit(
+        EVT_CORRECTION_REFUSED,
+        CorrectionRefusedEvent {
+            reason: reason.to_string(),
+        },
+    );
+}
 /// Resolution diary toggled / imported. Payload `{ ok, message, enabled, merge? }`.
 pub const EVT_RESOLUTION_DIARY: &str = "resolution-diary://changed";
 /// A learned word was Kept or Removed (teach-back). Payload: [`teach::TeachReport`].
@@ -4925,8 +4944,16 @@ pub fn spawn<R: Runtime>(
                                     let is_drift = ps.span_edit.is_some();
                                     if !injected {
                                         bubbles.taps.injection_failed(&local_date(now_ms()));
-                                        // Never claim a fix that didn't land.
-                                        let _ = app_handle.emit(EVT_CORRECTION_DISMISSED, ());
+                                        // Never claim a fix that didn't land — and never let the
+                                        // bubble vanish as if it were ignored: say it was refused.
+                                        // One exception: the user kept typing during the helper's
+                                        // short second look (`typed_during_check`). They have moved
+                                        // on, so a plain dismiss is the honest answer there.
+                                        if reason.as_deref() == Some("typed_during_check") {
+                                            let _ = app_handle.emit(EVT_CORRECTION_DISMISSED, ());
+                                        } else {
+                                            emit_accept_refused(&app_handle, reason.as_deref().unwrap_or("aborted"));
+                                        }
                                         bubbles.end_unaccepted_bubble(
                                             ps.word_end.saturating_sub(ps.word_len),
                                             &typed_key,
@@ -5134,7 +5161,7 @@ pub fn spawn<R: Runtime>(
                                         ps.typed,
                                         ps.target
                                     );
-                                    let _ = app_handle.emit(EVT_CORRECTION_DISMISSED, ());
+                                    emit_accept_refused(&app_handle, "permission");
                                 } else if !immediate {
                                     verdict = Verdict::RefusedPosition;
                                     // Anchored accept stays off: it has no length check.
@@ -5149,7 +5176,7 @@ pub fn spawn<R: Runtime>(
                                         caret,
                                         anchored_ok
                                     );
-                                    let _ = app_handle.emit(EVT_CORRECTION_DISMISSED, ());
+                                    emit_accept_refused(&app_handle, "position");
                                 } else {
                                     // Ask the sidecar to check the word's on-screen
                                     // length and inject only if it can be trusted. A
@@ -5205,6 +5232,9 @@ pub fn spawn<R: Runtime>(
                                 );
                                 bubbles.taps.tap(verdict, now_ms());
                                 if !accepted_ok {
+                                    if verdict == Verdict::RefusedSend {
+                                        emit_accept_refused(&app_handle, "send");
+                                    }
                                     bubbles.end_unaccepted_bubble(
                                         ended_slot.0,
                                         &ended_slot.1,
@@ -6806,7 +6836,7 @@ pub fn spawn<R: Runtime>(
                         tracing::warn!("INJECT_NO_RESULT id={}", f.id);
                         if let InjectRequest::Accept(ps) = f.request {
                             bubbles.taps.injection_failed(&local_date(now_ms()));
-                            let _ = app_handle.emit(EVT_CORRECTION_DISMISSED, ());
+                            emit_accept_refused(&app_handle, "no_result");
                             bubbles.end_unaccepted_bubble(
                                 ps.word_end.saturating_sub(ps.word_len),
                                 &bubble_key(&ps.typed),
@@ -8426,6 +8456,34 @@ mod tests {
     fn a_misspelt_capital_only_word_is_fixed_to_its_capital_form() {
         assert_eq!(correction_engine::recase_target(&match_source_case("britsh", "british")), "British");
         assert_eq!(correction_engine::recase_target(&match_source_case("BRITSH", "british")), "BRITISH");
+    }
+
+    /// Fail loud: every way a Shift accept can be refused tells the bubble
+    /// "refused", never just "dismissed" (which reads as the user ignoring it).
+    #[test]
+    fn a_refused_accept_is_announced_not_dismissed() {
+        let src = include_str!("engine.rs");
+        let from = src.find("InputEvent::InjectResult {").expect("InjectResult arm");
+        let to = src.find("InputEvent::Backspace { .. } =>").expect("Backspace arm");
+        assert!(from < to, "the accept-handling arms moved: update this lock");
+        let accept = &src[from..to];
+        // Every refusal path inside the accept handling announces itself.
+        for label in ["\"permission\"", "\"position\"", "\"send\"", "reason.as_deref().unwrap_or(\"aborted\")"] {
+            assert!(accept.contains(&format!("emit_accept_refused(&app_handle, {label})")), "{label}");
+        }
+        // The helper-timeout path lives in the watchdog tick.
+        assert!(src.contains("emit_accept_refused(&app_handle, \"no_result\")"));
+        // The only plain dismissal left in the accept path is the user typing on.
+        let res_from = src.find("InjectRequest::Accept(ps) =>").expect("accept result arm");
+        let res_to = src.find("InjectRequest::Revert(lc) =>").expect("revert result arm");
+        assert!(res_from < res_to);
+        let tap_from = src.find("InputEvent::ShiftTap { .. } =>").expect("ShiftTap arm");
+        assert!(tap_from < to);
+        for region in [&src[res_from..res_to], &src[tap_from..to]] {
+            assert!(!region.contains("emit(EVT_CORRECTION_DISMISSED") || region.contains("typed_during_check"));
+        }
+        assert_eq!(src[res_from..res_to].matches("emit(EVT_CORRECTION_DISMISSED").count(), 1);
+        assert_eq!(src[tap_from..to].matches("emit(EVT_CORRECTION_DISMISSED").count(), 0);
     }
 
     /// Source-level lock: the lane runs after the space-drift check and before

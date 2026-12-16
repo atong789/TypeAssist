@@ -33,6 +33,8 @@
   const ACCEPTED_LEARNING_MS = 6000;
   const ACCEPTED_FAMILIAR_MS = 1100;
   const REVERTED_MS = 1600;
+  // Long enough to read at a motor-impaired pace; the text is unchanged.
+  const REFUSED_MS = 3200;
 
   interface Suggested {
     typed: string;
@@ -48,7 +50,7 @@
     undo_available?: boolean;
   }
 
-  type Mode = "hidden" | "suggest" | "accepted" | "reverted";
+  type Mode = "hidden" | "suggest" | "accepted" | "reverted" | "refused";
   type Stage = "learning" | "familiar";
   let mode: Mode = "hidden";
   let typed = "";
@@ -136,6 +138,13 @@
         win.hide();
       }
     });
+    // An accept Jordan couldn't place safely. Say so — never vanish as if the user
+    // had ignored the bubble. Nothing was changed.
+    const offRefused = listen("corrections://refused", () => {
+      nonce += 1;
+      mode = "refused";
+      scheduleHide(REFUSED_MS);
+    });
     const offApplied = listen<Applied>("corrections://applied", (e) => {
       typed = e.payload.typed;
       target = e.payload.target;
@@ -161,6 +170,7 @@
       offDeleted.then((f) => f());
       offDismiss.then((f) => f());
       offApplied.then((f) => f());
+      offRefused.then((f) => f());
       clearTimeout(hideTimer);
     };
   });
@@ -195,6 +205,11 @@
       {:else if mode === "reverted"}
         <div class="body">
           <span class="lead">Reverted</span>
+        </div>
+      {:else if mode === "refused"}
+        <div class="body">
+          <span class="lead">Couldn't place that fix</span>
+          <div class="hint">Nothing was changed</div>
         </div>
       {/if}
     </div>
