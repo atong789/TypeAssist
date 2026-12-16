@@ -25,6 +25,7 @@ mod consent_lock;
 mod progress_glance;
 mod finger_speed;
 mod progress_story;
+mod progress_view;
 mod progress_reads;
 mod teach;
 mod resolution_diary;
