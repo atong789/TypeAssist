@@ -21,9 +21,6 @@
 //!
 //! Every number that decides this lives in [`TUNING`] and is a PLACEHOLDER.
 
-// Not wired to a screen yet (a later step adds the command and the shell).
-#![allow(dead_code)]
-
 use std::path::Path;
 
 use correction_engine::insights::{beyond_daily_noise, day_number};

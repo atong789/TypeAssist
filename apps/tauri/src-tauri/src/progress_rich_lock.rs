@@ -267,23 +267,118 @@ fn the_richer_view_never_paints_a_slip_red() {
     }
 }
 
-/// TEMPORARY (step 2): until the switch exists, a build made with
-/// `VITE_PROGRESS_RICH_PREVIEW=1` shows the richer view in the dropdown, for a
-/// hand test. Every other build must show exactly what it showed before.
+// ---- the switch's wiring (step 3) --------------------------------------------
+// The real surface is locked by `ui-lock --view`; these catch a wiring slip at
+// the source, where a screen run would take minutes.
+
+const MAIN: &str = include_str!("../../src/main.ts");
+const SHELL: &str = include_str!("../../src/routes/ProgressDropdown.svelte");
+const LIB: &str = include_str!("lib.rs");
+
 #[test]
-fn only_a_preview_build_shows_the_richer_view_in_the_dropdown() {
-    let main = include_str!("../../src/main.ts");
+fn the_progress_window_mounts_the_shell_and_nothing_hides_a_flag_in_the_build() {
     assert!(
-        main.contains(r#"const richPreview = import.meta.env.VITE_PROGRESS_RICH_PREVIEW === "1";"#),
-        "the preview flag must be read in one place, and be off unless it is exactly 1"
+        MAIN.contains("? ProgressDropdown"),
+        "the progress window must mount the shell, which chooses between the two views"
+    );
+    for (name, src) in [("main.ts", MAIN), ("shell", SHELL), ("rich", VIEW)] {
+        assert!(
+            !src.contains("VITE_PROGRESS_RICH_PREVIEW") && !src.contains("import.meta.env"),
+            "{name}: no build flag or environment switch may decide the view"
+        );
+    }
+    // The shell is the only place that chooses; the two views are not mounted
+    // straight from main.ts any more.
+    assert!(!MAIN.contains("ProgressRich") && !MAIN.contains("? ProgressPanel"));
+}
+
+#[test]
+fn the_shell_trusts_only_a_plain_true_and_never_promotes_on_an_error() {
+    assert!(
+        SHELL.contains("read_progress_view"),
+        "the shell asks the command"
     );
     assert!(
-        main.contains("? (richPreview ? ProgressRich : ProgressPanel)"),
-        "the progress window must show the calm card unless the preview flag is set"
+        SHELL.contains("calm_earned === true"),
+        "only an exact true earns the calm card"
     );
-    assert_eq!(
-        main.matches("ProgressRich").count(),
-        3,
-        "ProgressRich is imported once and used once, in that expression (plus the flag's own name)"
+    // An error, a missing answer or anything odd falls to the richer view with no toggle.
+    let catch = SHELL
+        .find("catch (e)")
+        .expect("the shell must handle a failed read");
+    assert!(
+        SHELL[catch..].contains("rich") && SHELL[catch..].contains("toggle: false"),
+        "a failed read must show the richer view with no toggle"
     );
+    assert!(
+        SHELL.contains(r#""ta.progressView""#) && SHELL.contains(r#"=== "rich""#),
+        "a stored choice can only select the richer view for someone who has earned the card"
+    );
+}
+
+#[test]
+fn the_shell_names_no_stage_and_the_toggle_is_a_plain_control_word() {
+    let all = format!("{SHELL}\n{MAIN}").to_lowercase();
+    for banned in [
+        "fluent",
+        "beginner",
+        "building back",
+        "graduat",
+        "stage",
+        "level",
+        "tier",
+    ] {
+        assert!(
+            !all.contains(banned),
+            "the switch names a stage: {banned:?}"
+        );
+    }
+    let copy = include_str!("../../src/lib/progressCopy.ts");
+    assert!(
+        copy.contains(r#"toggle: "Show full report""#),
+        "the card's toggle word"
+    );
+    assert!(
+        COPY.contains(r#"toggle: "Show summary""#),
+        "the report's toggle word"
+    );
+}
+
+#[test]
+fn the_command_is_registered_reads_only_and_says_so_when_it_cannot_read() {
+    assert!(
+        LIB.contains("async fn read_progress_view"),
+        "the command exists"
+    );
+    assert!(
+        LIB.contains("            read_progress_view,"),
+        "and is registered"
+    );
+    let at = LIB.find("async fn read_progress_view").unwrap();
+    let body = &LIB[at..at + LIB[at..].find("\n}\n").unwrap()];
+    assert!(
+        body.contains("progress_view::read("),
+        "it uses the step-1 rule, derived each read"
+    );
+    assert!(
+        body.contains("PROGRESS_VIEW_UNREADABLE"),
+        "an unreadable file is logged by name"
+    );
+    assert!(
+        !body.contains("write") && !body.contains("save"),
+        "it never writes"
+    );
+}
+
+#[test]
+fn the_richer_view_says_so_when_its_own_read_fails_and_never_looks_empty() {
+    assert!(
+        VIEW.contains("unreadable = true"),
+        "a failed read is remembered"
+    );
+    assert!(
+        VIEW.contains("{#if unreadable}") && VIEW.contains("copy.unreadable"),
+        "and said, in place of the empty state"
+    );
+    assert!(COPY.contains("I couldn’t read your progress just now"));
 }

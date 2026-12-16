@@ -11,6 +11,8 @@
 #   ./run.sh --build [APP]      prepare the copy and compile; open nothing
 #   ./run.sh --rich [APP]       the richer report (APP must be a build made with
 #                               VITE_PROGRESS_RICH_PREVIEW=1); --rich --sabotage must be RED
+#   ./run.sh --view [APP]       which view the dropdown shows, from the person's own data
+#   ./run.sh --demo-view earned|new [APP]   leave the dropdown open on an earned / a new history
 #   ./run.sh --demo-rich [APP]  leave the richer report open on made-up data for a person
 #   ./run.sh --pass=NAME [APP]  one pass only, while fixing
 set -uo pipefail
@@ -19,6 +21,8 @@ mode=green
 case "${1:-}" in
     --rich) mode=rich; shift
         case "${1:-}" in --sabotage) mode=richsab; shift ;; esac ;;
+    --view) mode=view; shift ;;
+    --demo-view) mode=demoview; kind=${2:-earned}; shift 2 ;;
     --demo-rich) mode=demo; shift ;;
     --sabotage|--probe|--build) mode=${1#--}; shift ;;
     --pass=*) mode=one; one=${1#--pass=}; shift ;;
@@ -92,6 +96,13 @@ case $mode in
             [ $got = 1 ] || { echo "NOT RED (exit $got): $broken"; status=1; }
         done
         [ $status = 0 ] && echo "RICH LOCK SABOTAGE: every change was caught" ;;
+    view)
+        status=0
+        for fixture in view_new view_slips view_take view_missing view_unreadable view_both view_oneway view_toggle view_nostage; do
+            echo "===== pass: which view ($fixture)"
+            pass $fixture || status=1
+        done ;;
+    demoview) [ "$kind" = new ] && pass demo_view_new || pass demo_view_both; status=$? ;;
     demo) pass demo_rich; status=$? ;;
     probe) pass probe; status=$? ;;
     one) pass "$one"; status=$? ;;

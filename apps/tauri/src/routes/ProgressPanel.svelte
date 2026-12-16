@@ -11,6 +11,11 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { progressCopy as copy } from "../lib/progressCopy";
 
+  // Given only to someone who has earned this card: a plain control that opens
+  // the fuller report. Without them the card is exactly what it was.
+  export let toggleLabel: string | null = null;
+  export let onToggle: (() => void) | null = null;
+
   interface Share {
     label: string;
     percent: number;
@@ -152,6 +157,10 @@
     </svg>
   </button>
 
+  {#if toggleLabel && onToggle}
+    <button class="switch" on:click={onToggle}>{toggleLabel}</button>
+  {/if}
+
   <header class="top">
     <h1>{copy.title}</h1>
     <p class="date">{dateLabel}</p>
@@ -265,6 +274,28 @@
     cursor: pointer;
   }
   .close:hover {
+    background: #2c2c31;
+    color: var(--ink);
+  }
+
+  /* Beside the close button, in the header row. Absolute, so the card's layout
+     (nothing to scroll) is exactly what it was. */
+  .switch {
+    position: absolute;
+    top: 0.5rem;
+    right: calc(0.75rem + 36px + 0.4rem);
+    min-height: 44px;
+    padding: 0 0.85rem;
+    border: 1px solid #38383e;
+    border-radius: 9px;
+    background: transparent;
+    color: var(--soft);
+    font: inherit;
+    font-size: 0.8125rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .switch:hover {
     background: #2c2c31;
     color: var(--ink);
   }
@@ -442,6 +473,7 @@
   }
 
   .close:focus,
+  .switch:focus,
   .part:focus,
   .door:focus {
     outline: 3px solid var(--focus-ring);
