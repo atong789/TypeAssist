@@ -32,6 +32,8 @@ export const progressCopy = {
   newMarker: "new",
   noWords: "No words yet today",
   wordsAfterNumber: (n: number) => (n === 1 ? "word so far today" : "words so far today"),
+  // A plain control word, offered only to someone who has earned the card.
+  toggle: "Show full report",
   doorway: "See your full progress →",
   doorwayLine: "your keys, and the words behind them, in the app.",
 };

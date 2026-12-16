@@ -188,7 +188,16 @@ func writeFixture(_ dir: URL, broken: String) throws {
     func put(_ name: String, _ o: Any) throws { try JSONSerialization.data(withJSONObject: o).write(to: dir.appendingPathComponent(name)) }
     // Counted the current way for a month — except in the pass where counting
     // "changed today", when nothing may be compared.
-    try put("data_version.json", ["version": 1, "migrated_ms": broken == "recent" ? ms : ms - 30 * 86_400_000])
+    // The dropdown shows the calm card only to someone whose own typing has earned
+    // it (a fall in slips, held, with offers taken), so every pass that looks at the
+    // card is given a history that did. It is long past, which is enough: earning
+    // is one-way. Story passes keep their recovery chart (17 weeks of rows), so
+    // counting changed 110 days ago and the weeks right after it are the baseline;
+    // the others change nothing but add the old history. "recent" is the one pass
+    // where counting changed today, so nothing can have been earned.
+    let storyLike = (["story", "storyprobe", "quiet", "q_over", "s_trend", "s_plate", "s_noticing", "s_words", "s_drill"] + Array(speedPlan.keys)).contains(broken)
+    let countedBack = storyLike ? 110 : 220
+    try put("data_version.json", ["version": 1, "migrated_ms": broken == "recent" ? ms : ms - countedBack * 86_400_000])
     var dists: [String: Any] = [:]
     for k in "abcdefghijklmnopqrstuvwxyz" {
         dists[String(k)] = ["correct_count": 400.0, "incorrect": [String: Double](), "last_update": ms]
@@ -239,13 +248,32 @@ func writeFixture(_ dir: URL, broken: String) throws {
     if storyModes.contains(broken) {
         // Weeks of typing to look back on: 17 full weeks, or 6 where the span is too short.
         let back = ["quiet", "s_trend"].contains(broken) ? 45 : 119
-        for b in 15...back { days.append(row(b, 900, 4, 23)) }
+        // The weeks right after counting changed are the baseline (10 % of words);
+        // everything since is 3 %, so the fall was earned long before today.
+        for b in 15...back { days.append(b >= 96 && b <= 109 ? row(b, 900, 9, 81) : row(b, 900, 4, 23)) }
         // Offer counts on the last 14 complete days: 12 shown, 5 taken, 2 retyped each
         // → 70 taken + 28 retyped = 98. Under the bar: 7 days × 2 taken = 14 (< 20).
         let (shown, taken, retyped, count) = ["quiet", "s_plate"].contains(broken) ? (7, 2, 0, 7) : (12, 5, 2, 14)
         for b in 1...count {
             let i = days.firstIndex { ($0["date"] as? String) == day(b) }!
             days[i]["bubbles_shown"] = shown; days[i]["accepted"] = taken; days[i]["self_matched"] = retyped
+        }
+        // Offers taken on the week just beyond the 28 days the plate counts, so the
+        // fall counts as earned without changing a number the screen adds up.
+        for b in 29...35 {
+            if let i = days.firstIndex(where: { ($0["date"] as? String) == day(b) }) {
+                days[i]["bubbles_shown"] = 12; days[i]["accepted"] = 5; days[i]["self_matched"] = 2
+            }
+        }
+    }
+    if !storyLike && broken != "recent" && !broken.hasPrefix("view_") {
+        // 14 baseline days at 10 % of words, then 21 days at 4 % with offers taken.
+        for b in 156...190 {
+            let base = b >= 177
+            let wobble = [0, 1, -1][b % 3]
+            var r = row(b, 200, 0, (base ? 20 : 8) + wobble)
+            r["bubbles_shown"] = 10; r["accepted"] = base ? 2 : 6; r["self_matched"] = 0
+            days.append(r)
         }
     }
     if let sp = speedPlan[broken] {
@@ -314,6 +342,47 @@ func writeFixture(_ dir: URL, broken: String) throws {
     }
 }
 
+/// The typing history for the passes that test which view the dropdown shows. Days
+/// end yesterday, in blocks of (days, slips a day of 200 words, offers shown a day,
+/// offers taken a day); today is a short partial row. Counting changed long ago.
+func writeViewHistory(_ dir: URL, kind: String) throws {
+    let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.locale = Locale(identifier: "en_US_POSIX")
+    func day(_ back: Int) -> String { f.string(from: Calendar.current.date(byAdding: .day, value: -back, to: Date())!) }
+    let ms = Int(Date().timeIntervalSince1970 * 1000)
+    try JSONSerialization.data(withJSONObject: ["version": 1, "migrated_ms": ms - 400 * 86_400_000] as [String: Any])
+        .write(to: dir.appendingPathComponent("data_version.json"))
+    typealias Block = (n: Int, slips: Int, shown: Int?, taken: Int?)
+    let base: Block = (14, 10, 10, 2), good: Block = (21, 4, 10, 6)
+    let blocks: [Block]
+    switch kind {
+    case "view_slips": blocks = [base, (21, 4, 10, 1)]            // slips fell, offers rarely taken
+    case "view_take": blocks = [base, (21, 10, 10, 6)]            // offers taken, slips unchanged
+    case "view_missing": blocks = [base, (21, 4, nil, nil)]       // slips fell, no offer counts
+    case "view_oneway": blocks = [base, good, (21, 30, 10, 0)]    // earned, then three awful weeks
+    default: blocks = [base, good]                                // both
+    }
+    var rows: [[String: Any]] = []
+    var back = blocks.reduce(0) { $0 + $1.n }
+    for b in blocks {
+        for i in 0..<b.n {
+            let slips = b.slips >= 2 ? b.slips + [0, 1, -1][i % 3] : b.slips
+            var r: [String: Any] = ["date": day(back), "words": 200, "slips": slips, "coord": 0, "precis": slips]
+            if let s = b.shown, let t = b.taken { r["bubbles_shown"] = s; r["accepted"] = t; r["self_matched"] = 0 }
+            rows.append(r); back -= 1
+        }
+    }
+    rows.append(["date": day(0), "words": 100, "slips": 5, "coord": 0, "precis": 5])
+    let file = dir.appendingPathComponent("progress_snapshots.json")
+    switch kind {
+    case "view_new": try? FileManager.default.removeItem(at: file)
+    case "view_unreadable":
+        // A row whose date cannot be read: the file parses, but the rule must say so.
+        rows[0]["date"] = "soon"
+        try JSONSerialization.data(withJSONObject: ["version": 1, "days": rows]).write(to: file)
+    default: try JSONSerialization.data(withJSONObject: ["version": 1, "days": rows]).write(to: file)
+    }
+}
+
 /// The insight rules this made-up Mac has shown, from the file itself.
 func shownRules(_ dir: URL) -> Set<String> {
     guard let d = try? Data(contentsOf: dir.appendingPathComponent("insights_seen.json")),
@@ -336,6 +405,10 @@ guard AXIsProcessTrusted() else { print("PRECONDITION: this Terminal needs Acces
 
 let dataDir = work.appendingPathComponent("data-\(mode)")
 try writeFixture(dataDir, broken: mode)
+if mode.hasPrefix("view_") { try writeViewHistory(dataDir, kind: mode) }
+// A person's look at the same two fixtures: "demo_view_both" is an earned history,
+// "demo_view_new" a brand-new one. The copy opens the dropdown and stays up.
+if mode.hasPrefix("demo_view_") { try writeViewHistory(dataDir, kind: String(mode.dropFirst(5))) }
 let app = try App(binary: binary, dataDir: dataDir.path, log: work.appendingPathComponent("app-\(mode).log"))
 func finish(_ code: Int32) -> Never { app.quit(); exit(code) }
 
@@ -487,6 +560,96 @@ func insightLock(_ expected: String) -> Never {
 if ["insight", "sentence", "seenfirst", "unshown"].contains(mode) { insightLock(first) }
 if mode == "longest" { insightLock(longest) }
 
+
+// -- which view the dropdown shows ---------------------------------------------
+/// The shell picks the calm card or the fuller report from the person's own typing.
+/// Each `view_*` pass is a data fixture; the lock opens the real dropdown and looks.
+///   view_new / view_slips / view_take / view_missing / view_unreadable: not earned,
+///     so the report, with no toggle (and an unreadable file says so, in the log too).
+///   view_both: earned, so the card, with a toggle beside the close button.
+///   view_oneway: earned, then three awful weeks: still the card.
+///   view_toggle: the toggle goes to the report and back, and the choice holds on reopen.
+///   view_nostage: earned; nothing about it is written anywhere in the data folder.
+func viewLock() -> Never {
+    func open() -> AXUIElement? {
+        guard app.menu("Progress") else { return nil }
+        return until(8, { app.window(width: 380...420) })
+    }
+    guard let w = open() else {
+        check(false, "menu-bar ▸ Progress opens the dropdown", "windows: \(app.windows.compactMap(frame)) · log: \(app.logText.suffix(600))"); finish(1)
+    }
+    check(true, "menu-bar ▸ Progress opens the dropdown")
+    _ = until(10, { let t = screenText(w); return t.contains("Slip rate") || t.contains("Accuracy") ? true : nil })
+    func text(_ x: AXUIElement) -> String { packed(screenText(x)) }
+    func isCard(_ x: AXUIElement) -> Bool { text(x).contains("Accuracy") && text(x).contains(packed("See your full progress")) }
+    // The report is known by its two tabs (a person with no days yet sees its empty state, not "Slip rate").
+    func isReport(_ x: AXUIElement) -> Bool { find(x, where: { $0 == "Statistics" }) != nil && find(x, where: { $0 == "Impact" }) != nil }
+    func button(_ x: AXUIElement, _ label: String) -> Node? { find(x, role: kAXButtonRole, where: { $0 == label }) }
+    func reopened() -> AXUIElement {
+        guard let r = open() else { check(false, "the dropdown reopens"); finish(1) }
+        _ = until(10, { let t = screenText(r); return t.contains("Slip rate") || t.contains("Accuracy") ? true : nil })
+        return r
+    }
+    func shut() { app.key(53); _ = until(4, { app.window(width: 380...420) == nil ? true : nil }) }
+    func nothingToScroll(_ x: AXUIElement) {
+        let window = frame(x)!
+        let outside = nodes(x).filter { n in !n.texts.isEmpty && (frame(n.element).map { !window.insetBy(dx: -1, dy: -1).contains($0) } ?? false) }
+        check(outside.isEmpty && !nodes(x).contains { $0.role == "AXScrollBar" }, "the card still has nothing to scroll", "\(outside.map { $0.texts })")
+        if let door = find(x, role: kAXButtonRole, where: { $0.contains("See your full progress") }).flatMap({ frame($0.element) }) {
+            check(door.height >= 44 && door.maxY <= window.maxY, "...and the doorway is still whole", "\(door) \(window)")
+        } else { check(false, "the doorway can be found") }
+    }
+    let cardToggle = "Show full report", reportToggle = "Show summary"
+    let notEarned = ["view_new", "view_slips", "view_take", "view_missing", "view_unreadable"]
+
+    if notEarned.contains(mode) {
+        check(isReport(w) && !isCard(w), "not earned: the fuller report", screenText(w))
+        check(button(w, cardToggle) == nil && button(w, reportToggle) == nil, "...with no toggle at all", screenText(w))
+        let flagged = app.logText.contains("PROGRESS_VIEW_UNREADABLE")
+        check(flagged == (mode == "view_unreadable"), mode == "view_unreadable" ? "an unreadable file is logged by name" : "a readable file logs no unreadable line", "")
+    } else {
+        check(isCard(w) && !isReport(w), "earned: the calm card", screenText(w))
+        guard let t = button(w, cardToggle), let tf = frame(t.element), let win = frame(w) else {
+            check(false, "the card has the toggle \"\(cardToggle)\"", screenText(w)); finish(1)
+        }
+        check(true, "...with the toggle \"\(cardToggle)\"")
+        let close = find(w, role: kAXButtonRole, where: { $0 == "Close progress" }).flatMap { frame($0.element) }
+        check(tf.height >= 43.5 && tf.minY - win.minY < 70, "...in the header row, at least 44 tall", "\(tf) \(win)")
+        check(close.map { tf.maxX <= $0.minX } == true, "...beside the close button, not over it", "\(tf) \(String(describing: close))")
+        let title = find(w, role: kAXStaticTextRole, where: { $0 == "Progress" }).flatMap { frame($0.element) }
+        check(title.map { tf.minX >= $0.maxX } == true, "...and clear of the title", "\(tf) \(String(describing: title))")
+        wait(0.5)
+        nothingToScroll(w)
+    }
+
+    if mode == "view_toggle" {
+        check(app.press(button(w, cardToggle)!), "press the toggle")
+        check(until(5, { isReport(w) ? true : nil }) != nil, "...the fuller report", screenText(w))
+        check(button(w, reportToggle) != nil, "...with a toggle back, \"\(reportToggle)\"", screenText(w))
+        check(fingerWords(text(w) == "" ? "" : screenText(w)).isEmpty, "...and no finger or hand wording in it", "\(fingerWords(screenText(w)))")
+        shut()
+        let again = reopened()
+        check(isReport(again) && button(again, reportToggle) != nil, "close and reopen: the choice holds, the report", screenText(again))
+        check(app.press(button(again, reportToggle)!), "press the toggle back")
+        check(until(5, { isCard(again) ? true : nil }) != nil, "...the card", screenText(again))
+        shut()
+        let third = reopened()
+        check(isCard(third) && button(third, cardToggle) != nil, "close and reopen: the card holds", screenText(third))
+    }
+    if mode == "view_nostage" {
+        // Nothing about being earned is written anywhere in the data folder.
+        var hits: [String] = []
+        let names = (try? FileManager.default.subpathsOfDirectory(atPath: dataDir.path)) ?? []
+        for n in names {
+            let lower = n.lowercased()
+            let body = ((try? String(contentsOf: dataDir.appendingPathComponent(n), encoding: .utf8)) ?? "").lowercased()
+            for word in ["calm_earned", "progress_view", "fluent", "beginner", "graduat", "stage"] where lower.contains(word) || body.contains(word) { hits.append("\(n): \(word)") }
+        }
+        check(hits.isEmpty && !names.isEmpty, "no stage, flag or label written anywhere in the data folder", "\(hits)")
+    }
+    print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))")
+    finish(failures == 0 ? 0 : 1)
+}
 
 // -- the richer view ---------------------------------------------------------
 /// The two-tab Statistics / Impact report, shown in the dropdown by a build made
@@ -711,7 +874,7 @@ func storyLock() -> Never {
 
     // Recovery: fixed scale, one picture, the counting change marked.
     let dates = DateFormatter(); dates.dateFormat = "d MMM"; dates.locale = Locale(identifier: "en_US_POSIX")
-    let changed = dates.string(from: Date(timeIntervalSinceNow: -30 * 86_400))
+    let changed = dates.string(from: Date(timeIntervalSinceNow: -110 * 86_400))
     check(has("The scale stays fixed from 80% to 100%"), "the recovery chart states its fixed scale", screenText(main))
     check(has("hollow = a week with too little typing to read") && has("a gap = no typing that week"), "...says how thin and missing weeks look", screenText(main))
     check(has("Counting changed \(changed)"), "...marks the day counting changed (\(changed))", screenText(main))
@@ -1023,6 +1186,12 @@ func cleanLock(carry: Bool) throws -> Never {
 }
 if mode == "clean" || mode == "s_carry" { try cleanLock(carry: mode == "s_carry") }
 if let plan = speedPlan[mode] { speedLock(plan) }
+if mode.hasPrefix("demo_view_") {
+    guard app.menu("Progress"), until(8, { app.window(width: 380...420) }) != nil else { check(false, "the dropdown opens"); finish(1) }
+    print("READY: the dropdown is open on a made-up \(mode == "demo_view_both" ? "earned" : "new") history. Use the menu-bar icon ▸ Progress. This copy closes itself in 25 minutes.")
+    wait(1500); finish(0)
+}
+if mode.hasPrefix("view_") { viewLock() }
 if mode.hasPrefix("rich") || mode.hasPrefix("s_rich") || mode == "demo_rich" { richLock() }
 if mode == "quiet" || mode == "q_over" || mode.hasPrefix("story") || mode.hasPrefix("s_") { storyLock() }
 
@@ -1117,12 +1286,14 @@ func focused() -> String {
 func focusIs(_ s: String) -> Bool { until(3, { focused().contains(s) ? true : nil }) != nil }
 func closed() -> Bool { until(4, { app.window(width: 380...420) == nil ? true : nil }) != nil }
 func reopen() -> AXUIElement? { app.menu("Progress") ? until(8, { app.window(width: 380...420) }) : nil }
-check(nodes(panel).filter { $0.role == kAXButtonRole }.count == 4, "four controls: close, the two rows, the doorway")
+check(nodes(panel).filter { $0.role == kAXButtonRole }.count == 5, "five controls: close, the toggle to the full report, the two rows, the doorway")
 let rowFrames = ["Coordination", "Precision"].compactMap { n in find(panel, role: kAXButtonRole, where: { $0.hasPrefix(n) }).flatMap { frame($0.element) } }
 check(rowFrames.count == 2 && rowFrames.allSatisfy { $0.height >= 44 && window.contains($0) }, "the Coordination and Precision rows are large buttons", "\(rowFrames)")
 check(focusIs("See your full progress"), "on open, focus is on the doorway", focused())
 app.key(48)
 check(focusIs("Close progress"), "Tab moves to close", focused())
+app.key(48)
+check(focusIs("Show full report"), "Tab reaches the toggle", focused())
 app.key(48)
 check(focusIs("Coordination"), "Tab reaches the Coordination row", focused())
 app.key(48)

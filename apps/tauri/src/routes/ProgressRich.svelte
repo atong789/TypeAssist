@@ -28,6 +28,10 @@
   import CorrectionPair from "../lib/CorrectionPair.svelte";
   import { richCopy as copy, type Score } from "../lib/progressRichCopy";
 
+  // Given only to someone who has earned the calm card: a plain control back to it.
+  export let toggleLabel: string | null = null;
+  export let onToggle: (() => void) | null = null;
+
   type Tab = "statistics" | "impact";
 
   // One learned correction, as the engine sees it. `obs` is the DECAYED weight
@@ -107,6 +111,8 @@
   }
   let insight: Featured | null = null;
   let opening = 0;
+  // True when the days could not be read: said plainly, never shown as an empty view.
+  let unreadable = false;
 
   // The command returns patterns sorted by obs desc, so each group is already
   // ranked by count; the glance shows the top few in each.
@@ -310,9 +316,11 @@
     invoke<ProgressDay[]>("read_progress_stats")
       .then((d) => {
         progressDays = d ?? [];
+        unreadable = false;
       })
       .catch(() => {
-        // Read-only; keep the last-known days rather than blanking.
+        // Read-only; keep the last-known days, and say so rather than look empty.
+        unreadable = true;
       });
   }
 
@@ -814,7 +822,11 @@
       <!-- Statistics — how I type. Live today numbers + accumulated trends.
            Mirror not scoreboard: neutral single color, never red, no targets;
            a flat trend reads as steady. -->
-      {#if progressDays.length === 0}
+      {#if unreadable}
+        <div class="empty">
+          <p class="empty-sub">{copy.unreadable}</p>
+        </div>
+      {:else if progressDays.length === 0}
         <div class="empty">
           <p class="empty-lead">{copy.stats.emptyLead}</p>
           <p class="empty-sub">{copy.stats.emptySub}</p>
@@ -984,6 +996,9 @@
       <line x1="8" y1="10" x2="16" y2="10" />
     </svg>
     <span>{copy.footer}</span>
+    {#if toggleLabel && onToggle}
+      <button class="switch" on:click={onToggle}>{toggleLabel}</button>
+    {/if}
   </footer>
 </div>
 
@@ -1030,6 +1045,27 @@
     font-weight: 700;
     letter-spacing: 0.04em;
     text-transform: uppercase;
+  }
+
+  .switch {
+    margin-left: auto;
+    min-height: 44px;
+    padding: 0 0.85rem;
+    border: 1px solid var(--hairline);
+    border-radius: 9px;
+    background: transparent;
+    color: canvastext;
+    font: inherit;
+    font-size: 0.85rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .switch:hover {
+    background: color-mix(in srgb, canvastext 8%, canvas);
+  }
+  .switch:focus {
+    outline: 3px solid var(--focus-ring);
+    outline-offset: 2px;
   }
 
   .close {

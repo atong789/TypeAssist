@@ -1358,6 +1358,30 @@ async fn read_progress_glance(app: AppHandle) -> Result<progress_glance::Glance,
     progress_glance::read(&dir, &engine::local_today())
 }
 
+/// What the shell needs to choose between the two dropdown views: only whether
+/// the calm card has been earned. No stage, no label.
+#[derive(serde::Serialize)]
+struct ProgressViewAnswer {
+    calm_earned: bool,
+}
+
+/// Tauri command: has this person earned the calm card? Worked out afresh from
+/// their own typing each time (`progress_view::earned`); nothing is stored. An
+/// unreadable file is an error, logged by name, never a quiet "yes" or "no": the
+/// shell shows the richer view on an error and never promotes anyone. Read-only.
+#[tauri::command]
+async fn read_progress_view(app: AppHandle) -> Result<ProgressViewAnswer, String> {
+    flush_for_command(engine_sender(&app)).await;
+    let dir = typeassist_data_dir().ok_or("no data directory (HOME unset)".to_string())?;
+    match progress_view::read(&dir, &engine::local_today()) {
+        Ok(calm_earned) => Ok(ProgressViewAnswer { calm_earned }),
+        Err(e) => {
+            tracing::warn!("PROGRESS_VIEW_UNREADABLE {e}");
+            Err(e)
+        }
+    }
+}
+
 /// Tauri command: what the app's Progress screen shows beneath the keyboard (the
 /// recovery trend and the last-28-days value view), each absent until its data
 /// is meaningful. Read-only.
@@ -1656,6 +1680,7 @@ pub fn run() {
             read_word_patterns,
             read_progress_stats,
             read_progress_glance,
+            read_progress_view,
             read_progress_story,
             read_typing_speed,
             read_time_saved,

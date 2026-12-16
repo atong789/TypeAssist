@@ -68,4 +68,8 @@ export const richCopy = {
   },
 
   footer: "Switch views — click, or press 1 / 2",
+  // A plain control word, back to the card; offered only to someone who has earned it.
+  toggle: "Show summary",
+  // Said when the days could not be read; never an empty-looking view.
+  unreadable: "I couldn’t read your progress just now. Nothing has been changed. Try opening this again.",
 };
