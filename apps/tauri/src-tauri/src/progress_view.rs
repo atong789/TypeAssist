@@ -536,4 +536,75 @@ mod tests {
             }
         }
     }
+
+    /// Read-only look at the real data folder (or `TYPEASSIST_DATA_DIR`): what the rule
+    /// says and the numbers behind it. Writes nothing. `cargo test -p typeassist-app
+    /// real_state_view -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_state_view() {
+        let dir = crate::typeassist_data_dir().expect("data dir");
+        let today = crate::engine::local_today();
+        println!("data dir: {}", dir.display());
+        println!("today: {today}");
+        println!("rule says: {:?}", read(&dir, &today));
+        let since = crate::progress_glance::counted_since(&dir);
+        println!("counting last changed (day number): {since:?}");
+        let bytes = std::fs::read(dir.join(FILE)).expect("progress file");
+        let file: File = serde_json::from_slice(&bytes).expect("parse");
+        let today_n = day_number(&today).unwrap();
+        let mut days: Vec<Day> = file
+            .days
+            .iter()
+            .map(|r| Day {
+                day: day_number(&r.date).unwrap(),
+                words: r.words,
+                slips: r.slips,
+                shown: r.bubbles_shown,
+                accepted: r.accepted,
+            })
+            .collect();
+        days.sort_by_key(|d| d.day);
+        println!("rows: {} ({} .. {})", days.len(), days.first().map(|d| d.day).unwrap_or(0), days.last().map(|d| d.day).unwrap_or(0));
+        let t = &TUNING;
+        let usable: Vec<&Day> = days
+            .iter()
+            .filter(|d| since.is_some_and(|s| d.day > s) && d.day < today_n && d.words > 0)
+            .collect();
+        println!("complete typing days since counting changed: {}", usable.len());
+        if usable.len() <= t.baseline_days {
+            println!("not enough days for a baseline ({} needed)", t.baseline_days + 1);
+            return;
+        }
+        let base = &usable[..t.baseline_days];
+        let (bw, bs): (u64, u64) = (base.iter().map(|d| d.words).sum(), base.iter().map(|d| d.slips).sum());
+        println!(
+            "baseline: first {} typing days (day {}..{}): {} words, {} slips = {:.2}%",
+            t.baseline_days, base[0].day, base[base.len() - 1].day, bw, bs, 100.0 * bs as f64 / bw.max(1) as f64
+        );
+        let end = usable[usable.len() - 1].day;
+        for k in 0..t.held_windows {
+            let hi = end - k * t.window_days;
+            let lo = hi - t.window_days + 1;
+            let w: Vec<&&Day> = usable.iter().filter(|d| d.day >= lo && d.day <= hi).collect();
+            let (ww, ws): (u64, u64) = (w.iter().map(|d| d.words).sum(), w.iter().map(|d| d.slips).sum());
+            println!(
+                "window {k} (day {lo}..{hi}): {} typing days, {} words, {} slips = {:.2}%",
+                w.len(), ww, ws, 100.0 * ws as f64 / ww.max(1) as f64
+            );
+        }
+        let first = end - t.held_windows * t.window_days + 1;
+        let (mut shown, mut taken, mut with) = (0u64, 0u64, 0usize);
+        for d in usable.iter().filter(|d| d.day >= first) {
+            if let (Some(s), Some(a)) = (d.shown, d.accepted) {
+                shown += s;
+                taken += a.min(s);
+                with += 1;
+            }
+        }
+        println!(
+            "offers over day {first}..{end}: {shown} shown, {taken} taken ({:.1}%) on {with} days with counters (needs {} offers and {}‰)",
+            100.0 * taken as f64 / shown.max(1) as f64, t.take_min_offers, t.take_min_permille
+        );
+    }
 }

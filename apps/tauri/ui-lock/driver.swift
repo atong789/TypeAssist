@@ -403,8 +403,12 @@ guard args.count >= 4 else { print("usage: driver APP_BINARY WORK_DIR MODE"); ex
 let binary = args[1], work = URL(fileURLWithPath: args[2]), mode = args[3]
 guard AXIsProcessTrusted() else { print("PRECONDITION: this Terminal needs Accessibility"); exit(2) }
 
-let dataDir = work.appendingPathComponent("data-\(mode)")
-try writeFixture(dataDir, broken: mode)
+// "real" / "demo_real": a COPY of a real data folder (UILOCK_DATA), used as it is.
+let usesCopy = mode == "real" || mode == "demo_real"
+let dataDir = usesCopy
+    ? URL(fileURLWithPath: ProcessInfo.processInfo.environment["UILOCK_DATA"] ?? "/nonexistent")
+    : work.appendingPathComponent("data-\(mode)")
+if !usesCopy { try writeFixture(dataDir, broken: mode) }
 if mode.hasPrefix("view_") { try writeViewHistory(dataDir, kind: mode) }
 // A person's look at the same two fixtures: "demo_view_both" is an earned history,
 // "demo_view_new" a brand-new one. The copy opens the dropdown and stays up.
@@ -560,6 +564,45 @@ func insightLock(_ expected: String) -> Never {
 if ["insight", "sentence", "seenfirst", "unshown"].contains(mode) { insightLock(first) }
 if mode == "longest" { insightLock(longest) }
 
+
+// -- the real data, on a copy ---------------------------------------------------
+/// Opens the dropdown on a COPY of real data and checks it shows the view the rule gives
+/// (UILOCK_EXPECT = report | card), the toggle only where it belongs, and that opening
+/// puts the attention dot out and marks only what was on screen. Writes only to the copy.
+func realLock() -> Never {
+    let expect = ProcessInfo.processInfo.environment["UILOCK_EXPECT"] ?? "report"
+    let seenBefore = shownRules(dataDir)
+    let dotBefore = until(15, { dotLit() ? true : nil }) != nil
+    print("info: before opening, the menu-bar icon \(dotBefore ? "carries" : "does not carry") the new-in-Progress dot; sentences already shown: \(seenBefore.sorted())")
+    guard app.menu("Progress"), let w = until(8, { app.window(width: 380...420) }) else { check(false, "the dropdown opens"); finish(1) }
+    _ = until(10, { let t = screenText(w); return t.contains("Slip rate") || t.contains("Accuracy") || t.contains("Statistics") ? true : nil })
+    wait(1.5)
+    let t = packed(screenText(w))
+    let isCard = t.contains("Accuracy") && t.contains(packed("See your full progress"))
+    let isReport = find(w, where: { $0 == "Statistics" }) != nil && find(w, where: { $0 == "Impact" }) != nil
+    let toggles = ["Show full report", "Show summary"].filter { l in find(w, role: kAXButtonRole, where: { $0 == l }) != nil }
+    check(expect == "report" ? (isReport && !isCard) : (isCard && !isReport), "the dropdown shows the \(expect) the rule gives", screenText(w))
+    check(expect == "report" ? toggles.isEmpty : toggles.count == 1, expect == "report" ? "...with no toggle anywhere" : "...with its toggle", "\(toggles)")
+    if expect == "card", let b = find(w, role: kAXButtonRole, where: { $0 == "Show full report" }) {
+        _ = app.press(b)
+        check(until(5, { find(w, where: { $0 == "Statistics" }) != nil ? true : nil }) != nil, "the toggle opens the report", screenText(w))
+        app.key(53); _ = until(4, { app.window(width: 380...420) == nil ? true : nil })
+        if app.menu("Progress"), let w2 = until(8, { app.window(width: 380...420) }) {
+            wait(1.5)
+            check(find(w2, where: { $0 == "Statistics" }) != nil, "close and reopen: the choice holds", screenText(w2))
+            if let back = find(w2, role: kAXButtonRole, where: { $0 == "Show summary" }) { _ = app.press(back) }
+            check(until(5, { packed(screenText(w2)).contains("Accuracy") ? true : nil }) != nil, "the toggle comes back to the card", screenText(w2))
+        } else { check(false, "the dropdown reopens") }
+    }
+    // The insight line and the dot.
+    check(until(5, { dotLit() ? nil : true }) != nil, "after opening, the new-in-Progress dot is out", app.statusItem())
+    let seenAfter = shownRules(dataDir)
+    let said = nodes(w).filter { $0.role == kAXStaticTextRole }.flatMap { $0.texts }.filter { $0.count > 60 }
+    print("info: sentence(s) on screen: \(said.isEmpty ? "none (nothing earned, or all shown already)" : "\(said.count)"); sentences marked shown now: \(seenAfter.sorted())")
+    check(seenAfter.isSuperset(of: seenBefore), "nothing that was shown was un-shown", "\(seenBefore) \(seenAfter)")
+    print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))")
+    finish(failures == 0 ? 0 : 1)
+}
 
 // -- which view the dropdown shows ---------------------------------------------
 /// The shell picks the calm card or the fuller report from the person's own typing.
@@ -1186,6 +1229,12 @@ func cleanLock(carry: Bool) throws -> Never {
 }
 if mode == "clean" || mode == "s_carry" { try cleanLock(carry: mode == "s_carry") }
 if let plan = speedPlan[mode] { speedLock(plan) }
+if mode == "demo_real" {
+    guard app.menu("Progress"), until(8, { app.window(width: 380...420) }) != nil else { check(false, "the dropdown opens"); finish(1) }
+    print("READY: the dropdown is open on a COPY of your real data. Use the menu-bar icon ▸ Progress. This copy closes itself in 25 minutes.")
+    wait(1500); finish(0)
+}
+if mode == "real" { realLock() }
 if mode.hasPrefix("demo_view_") {
     guard app.menu("Progress"), until(8, { app.window(width: 380...420) }) != nil else { check(false, "the dropdown opens"); finish(1) }
     print("READY: the dropdown is open on a made-up \(mode == "demo_view_both" ? "earned" : "new") history. Use the menu-bar icon ▸ Progress. This copy closes itself in 25 minutes.")

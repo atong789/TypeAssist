@@ -22,6 +22,8 @@ case "${1:-}" in
     --rich) mode=rich; shift
         case "${1:-}" in --sabotage) mode=richsab; shift ;; esac ;;
     --view) mode=view; shift ;;
+    --real) mode=real; export UILOCK_DATA="$2" UILOCK_EXPECT="${3:-report}"; shift 3 ;;
+    --demo-real) mode=demoreal; export UILOCK_DATA="$2"; shift 2 ;;
     --demo-view) mode=demoview; kind=${2:-earned}; shift 2 ;;
     --demo-rich) mode=demo; shift ;;
     --sabotage|--probe|--build) mode=${1#--}; shift ;;
@@ -103,6 +105,8 @@ case $mode in
             pass $fixture || status=1
         done ;;
     demoview) [ "$kind" = new ] && pass demo_view_new || pass demo_view_both; status=$? ;;
+    real) pass real; status=$? ;;
+    demoreal) pass demo_real; status=$? ;;
     demo) pass demo_rich; status=$? ;;
     probe) pass probe; status=$? ;;
     one) pass "$one"; status=$? ;;
