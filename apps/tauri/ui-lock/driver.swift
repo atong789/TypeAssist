@@ -266,7 +266,9 @@ func writeFixture(_ dir: URL, broken: String) throws {
             }
         }
     }
-    if !storyLike && broken != "recent" && !broken.hasPrefix("view_") {
+    // (The report's own passes are for someone who has NOT earned the card.)
+    let wantsReport = broken.hasPrefix("rich") || broken.hasPrefix("s_rich") || broken == "demo_rich"
+    if !storyLike && broken != "recent" && !broken.hasPrefix("view_") && !wantsReport {
         // 14 baseline days at 10 % of words, then 21 days at 4 % with offers taken.
         for b in 156...190 {
             let base = b >= 177
