@@ -246,6 +246,16 @@ fn channel_loglik(model: &ErrorModel, cand: &str, typed: &str) -> f64 {
     s
 }
 
+/// One candidate's score: `ALPHA·log10(freq + 1) + BETA·channel_loglik`. The one
+/// definition of the formula — [`guess`] and [`crate::reach`] both call it, so the
+/// two can never drift apart.
+pub(crate) fn candidate_score(model: &ErrorModel, lex: &Lexicon, cand: &str, typed: &str) -> f64 {
+    ALPHA * ((lex.frequency(cand) as f64) + 1.0).log10() + BETA * channel_loglik(model, cand, typed)
+}
+
+/// Softmax temperature for [`Guess::confidence`], shared with [`crate::reach`].
+pub(crate) const CONFIDENCE_TEMP: f64 = TEMP;
+
 /// The guesser's verdict for one garbled token.
 pub struct Guess {
     pub word: String,
@@ -276,12 +286,7 @@ pub fn guess(model: &ErrorModel, typed: &str, lex: &Lexicon) -> Option<Guess> {
 
     let scored: Vec<(String, f64)> = all
         .iter()
-        .map(|w| {
-            let freq = lex.frequency(w);
-            let score =
-                ALPHA * ((freq as f64) + 1.0).log10() + BETA * channel_loglik(model, w, typed);
-            (w.clone(), score)
-        })
+        .map(|w| (w.clone(), candidate_score(model, lex, w, typed)))
         .collect();
 
     let max = scored.iter().map(|(_, s)| *s).fold(f64::MIN, f64::max);
@@ -298,4 +303,30 @@ pub fn guess(model: &ErrorModel, typed: &str, lex: &Lexicon) -> Option<Guess> {
         confidence,
         offset_only,
     })
+}
+
+#[cfg(test)]
+mod score_tests {
+    use super::*;
+
+    #[test]
+    fn candidate_score_is_the_documented_formula() {
+        // ALPHA·log10(freq + 1) + BETA·channel — the one definition `guess` and the
+        // shadow reach share. Dropping either term fails here, not just in a test
+        // that would agree with itself.
+        let lex = Lexicon::shared();
+        let seen = build_model(vec![("the", "teh", 3.0)]);
+        let want = ALPHA * ((lex.frequency("the") as f64) + 1.0).log10()
+            + BETA * channel_loglik(&seen, "the", "teh");
+        assert!((candidate_score(&seen, lex, "the", "teh") - want).abs() < 1e-12);
+        // the learned channel really contributes
+        let blank = ErrorModel::default();
+        assert!(
+            candidate_score(&seen, lex, "the", "teh") > candidate_score(&blank, lex, "the", "teh")
+        );
+        // and so does commonness
+        assert!(
+            candidate_score(&blank, lex, "the", "teh") > candidate_score(&blank, lex, "thy", "teh")
+        );
+    }
 }
