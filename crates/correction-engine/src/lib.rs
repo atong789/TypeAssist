@@ -19,6 +19,7 @@ pub mod candidates;
 pub mod decision;
 pub mod guess_ledger;
 pub mod guesser;
+pub mod reach;
 pub mod insights;
 pub mod insights_copy;
 pub mod insights_seen;
