@@ -436,7 +436,9 @@
             The shape of how you type: which keys you slip on, how long you hold keys and pause between them, the short words you fix (like “teh” →
             “the”), and a private count of the dictionary words you use and how often. Names and terms
             you use again and again can join your own word list, so I recognise them instead of
-            treating them as slips.
+            treating them as slips. I also keep numbers — never words — about how a wider guess at the
+            word you meant would have done, so I can learn whether it is worth offering. Nothing is
+            shown or changed from it.
           </p>
         </section>
         <section class="privacy-block">
