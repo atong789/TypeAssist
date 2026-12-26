@@ -21,6 +21,8 @@ mod menu_focus;
 mod os_dictionary;
 #[cfg(test)]
 mod privacy_lock;
+#[allow(dead_code)] // wired to the engine in PR 3
+mod reach_store;
 mod consent_lock;
 mod progress_glance;
 mod finger_speed;
