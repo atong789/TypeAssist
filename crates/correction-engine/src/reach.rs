@@ -297,6 +297,13 @@ pub struct Shadow {
     pub has_one_edit_neighbour: bool,
 }
 
+/// Whether `typed` is in the reach's range (letters only, 3–14 long), and its
+/// lowercased form. The engine glue counts a refusal by its named reason
+/// before any work is queued.
+pub fn check_word(typed: &str) -> Result<String, Skip> {
+    letters_only(typed)
+}
+
 fn letters_only(typed: &str) -> Result<String, Skip> {
     let t = typed.to_ascii_lowercase();
     let n = t.chars().count();
