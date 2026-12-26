@@ -40,6 +40,7 @@ const EVERY_FILE: &[&str] = &[
     "learned_lexicon.json",
     "progress_snapshots.json",
     "space_drift.json",
+    "reach_events.jsonl",
     "allow_list.json",
     "guess_accuracy.json",
     "resolution_diary.jsonl",

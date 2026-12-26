@@ -47,6 +47,14 @@ pub const GROUPS: &[Group] = &[
         ],
     },
     Group {
+        title: "A wider guess, run quietly",
+        what: "Numbers and single keys about how a wider search for the word you meant would have done, kept to learn whether it is worth offering. Nothing is shown or changed from it. No words.",
+        kept: "Until you delete it.",
+        holds_words: false,
+        test_builds_only: false,
+        files: &[Name("reach_events.jsonl")],
+    },
+    Group {
         title: "How you accept suggestions",
         what: "How long you held Shift near a suggestion and what happened, as daily totals. No words or keys.",
         kept: "90 days.",
