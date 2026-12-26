@@ -817,6 +817,9 @@ struct BubbleLedger {
     drift: DriftLedger,
     /// What happened to each Shift press near a suggestion.
     taps: TapLedger,
+    /// Shadow reach (observe only): the worker, the pending map and the numbers-only
+    /// record. Nothing in it can show a bubble or change typing.
+    reach: crate::reach_shadow::ReachShadow,
 }
 
 impl BubbleLedger {
@@ -2591,6 +2594,16 @@ fn tick_resolver<R: Runtime>(
 ) {
     let now = now_ms();
 
+    // Shadow reach, seal side (observe only): queue every motor record not yet
+    // seen. Does no reach work on this thread.
+    {
+        let patterns: &WordPatternStore = word_patterns;
+        let map: &MotorMap = motor_map;
+        bubbles.reach.poll(motor_ledger, &|w| {
+            shadow_suggestion(w, patterns, Lexicon::shared(), map).is_some()
+        });
+    }
+
     // --- Decision pass (C5b lexicon proposer): unknown words only. ---
     let dchanges = resolver.tick(now, anchors.anchors(), line_buf, caret, ledger.iter());
     for (record_id, outcome) in dchanges {
@@ -2694,6 +2707,9 @@ fn tick_resolver<R: Runtime>(
                                 }
                             }
                         }
+                        // Shadow reach, outcome side (observe only): join this word's
+                        // shadow answer with what it was corrected to.
+                        bubbles.reach.on_corrected(record_id, corrected.as_deref(), now);
                         // Watch Dog Not Attack Dog (M3 autocorrect coexistence):
                         // a word was just corrected toward a COMMON target that
                         // Jordan didn't cause (his own accepts are echo-skipped
@@ -4396,6 +4412,10 @@ pub fn spawn<R: Runtime>(
             BubbleLedger::with_diary(ResolutionDiary::open(typeassist_dir(), now_ms()));
         // Early space-drift (Build 3a): the per-user record + reconcile counters.
         bubbles.drift = DriftLedger::open(typeassist_dir());
+        // Shadow reach: observe only. The worker gets the patterns and per-key
+        // counts before the first word is polled.
+        bubbles.reach = crate::reach_shadow::ReachShadow::open(typeassist_dir());
+        bubbles.reach.refresh(&word_patterns, &stats, now_ms());
         let taps_path = typeassist_dir().map(|d| d.join(TAPS_FILE));
         if let Some(path) = taps_path.as_deref() {
             bubbles.taps = TapLedger::load(path);
@@ -5416,6 +5436,7 @@ pub fn spawn<R: Runtime>(
                                     rhythm_store::dump(&rhythm);
                                     bubbles.diary.dump();
                                     bubbles.drift.dump(pending_suggestion.is_some());
+                                    bubbles.reach.dump();
                                     bubbles.taps.dump();
                                     accept_ledger.dump(in_flight.is_some());
                                     dump_classifications(&word_patterns, &motor_map);
@@ -6746,6 +6767,8 @@ pub fn spawn<R: Runtime>(
                                         now_ms(),
                                     ));
                                     bubbles.drift = DriftLedger::open(typeassist_dir());
+                                    bubbles.reach = crate::reach_shadow::ReachShadow::open(typeassist_dir());
+                                    bubbles.reach.refresh(&word_patterns, &stats, now_ms());
                                     awaiting_onboarding = true;
                                     // Emit only: no settings file until the user sets one.
                                     persist_and_emit_allow_list(&app_handle, &allow_list, None);
@@ -6818,6 +6841,9 @@ pub fn spawn<R: Runtime>(
                         &mut bubbles,
                         &mut competitor_sense,
                     );
+                    // Shadow reach (observe only): take the worker's answers, expire
+                    // the unanswered, refresh its inputs on a slow cadence.
+                    bubbles.reach.tick(now_ms(), &word_patterns, &stats);
 
                     // Watch Dog re-arm: zero stale competitor evidence once a
                     // full idle window has passed with no footprint (the host
@@ -7009,6 +7035,7 @@ pub fn spawn<R: Runtime>(
                         }
                         bubbles.diary.dump();
                                     bubbles.drift.dump(pending_suggestion.is_some());
+                                    bubbles.reach.dump();
                                     bubbles.taps.dump();
                                     accept_ledger.dump(in_flight.is_some());
                         // Read-only kill-switch observability (no injection).

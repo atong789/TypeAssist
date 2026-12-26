@@ -148,6 +148,8 @@ pub const SKIP_TOO_LONG: &str = "too_long";
 pub const SKIP_NOT_LETTERS: &str = "not_letters";
 pub const SKIP_NO_WORKER: &str = "worker_busy";
 pub const SKIP_OFF: &str = "gate_off";
+/// A motor record the ledger dropped before the shadow looked at it.
+pub const SKIP_EVICTED: &str = "evicted";
 
 #[derive(Debug, Default)]
 pub struct ReachStore {
@@ -292,12 +294,13 @@ impl ReachStore {
             .collect::<Vec<_>>()
             .join(",");
         let line = format!(
-            "SHADOWREACH_DUMP eligible={} ran={} skipped={} [{}] produced={} joined={} expired={} \
+            "SHADOWREACH_DUMP eligible={} ran={} skipped={} [{}] evicted={} produced={} joined={} expired={} \
              filtered={} written={} write_failed={} pending={pending} in_flight={in_flight} file_bytes={}",
             self.eligible,
             self.ran,
             self.skipped_total(),
             skipped,
+            self.skipped.get(SKIP_EVICTED).copied().unwrap_or(0),
             self.produced,
             self.joined,
             self.expired,
