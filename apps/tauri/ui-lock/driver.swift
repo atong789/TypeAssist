@@ -393,6 +393,34 @@ func shownRules(_ dir: URL) -> Set<String> {
     return Set(e.filter { $0["seen_at"] != nil }.compactMap { $0["rule_id"] as? String })
 }
 
+
+// ---- "Your words" (Settings): made-up learned words ---------------------------
+/// Six made-up words, sorted the way the screen sorts them (case-insensitive).
+let madeUpWords = ["brinkle", "krutrimish", "mopsy", "quillby", "vantor", "zorbo"]
+func writeLearned(_ dir: URL, mode: String) throws {
+    let file = dir.appendingPathComponent("learned_lexicon.json")
+    if mode == "words_none" { try? FileManager.default.removeItem(at: file); return }
+    let ms = Int(Date().timeIntervalSince1970 * 1000)
+    let words: [[String: Any]] = madeUpWords.enumerated().map { i, w in
+        ["word": w, "lane": ["kind": "fast"], "motor_verdict": "clean", "tier": ["kind": "confirmed"],
+         "occasions": 9, "last_motor_evidence": 0.0, "last_record_id": i + 1, "last_seen_ms": ms - 86_400_000,
+         "plausibility": -2.5, "proximity": "far_from_known", "norvig_freq": 0, "version": 4]
+    }
+    try JSONSerialization.data(withJSONObject: ["version": 1, "words": words]).write(to: file)
+}
+func learnedFile(_ dir: URL) -> (words: [String], removed: [String]) {
+    guard let d = try? Data(contentsOf: dir.appendingPathComponent("learned_lexicon.json")),
+          let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return ([], []) }
+    let w = (o["words"] as? [[String: Any]] ?? []).compactMap { $0["word"] as? String }
+    return (w, o["removed"] as? [String] ?? [])
+}
+/// The macOS user dictionary is the person's own: Jordan must leave it exactly as it was.
+func macDictionaryStamp() -> String {
+    let p = NSHomeDirectory() + "/Library/Spelling/LocalDictionary"
+    guard let a = try? FileManager.default.attributesOfItem(atPath: p) else { return "absent" }
+    return "\(a[.size] ?? 0) @ \((a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+}
+
 // ---- the lock --------------------------------------------------------------
 var failures = 0
 func check(_ ok: Bool, _ what: String, _ detail: @autoclosure () -> String = "") {
@@ -412,6 +440,8 @@ let dataDir = usesCopy
     : work.appendingPathComponent("data-\(mode)")
 if !usesCopy { try writeFixture(dataDir, broken: mode) }
 if mode.hasPrefix("view_") { try writeViewHistory(dataDir, kind: mode) }
+if mode.hasPrefix("words") { try writeLearned(dataDir, mode: mode) }
+let dictionaryBefore = macDictionaryStamp()
 // A person's look at the same two fixtures: "demo_view_both" is an earned history,
 // "demo_view_new" a brand-new one. The copy opens the dropdown and stays up.
 if mode.hasPrefix("demo_view_") { try writeViewHistory(dataDir, kind: String(mode.dropFirst(5))) }
@@ -1229,6 +1259,86 @@ func cleanLock(carry: Bool) throws -> Never {
     print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))")
     exit(failures == 0 ? 0 : 1)
 }
+
+/// The "Your words" group in Settings, on the real screen: six made-up learned words,
+/// each with a Remove button; what pressing it (and Space, and Return) does; what the
+/// file and the log say; where focus goes; and that the macOS dictionary is untouched.
+func wordsLock(none: Bool) -> Never {
+    guard app.menu("Open the App"), let w = until(8, { app.window(width: 760...800) }) else {
+        check(false, "Open the App opens the app window"); print("UI LOCK: RED (\(failures))"); finish(1)
+    }
+    AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+    wait(1)
+    if let t = until(6, { find(w, role: kAXRadioButtonRole, where: { $0 == "Settings" }) }) { _ = app.press(t) }
+    wait(1.5)
+    func text() -> String { packed(screenText(w)) }
+    func button(_ word: String) -> Node? { find(w, role: kAXButtonRole, where: { $0 == "Remove \(word) from your words" }) }
+    func buttons() -> [Node] { nodes(w).filter { $0.role == kAXButtonRole && $0.texts.contains { $0.hasPrefix("Remove ") && $0.hasSuffix(" from your words") } } }
+    func focusText() -> String {
+        guard let f = attr(app.ax, kAXFocusedUIElementAttribute) else { return "" }
+        let e = f as! AXUIElement
+        return [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute].map { str(e, $0) }.joined(separator: " ")
+    }
+    _ = until(8, { text().contains(packed("Your Typing Data")) ? true : nil })
+    check(text().contains(packed("Your Typing Data")), "Settings has loaded")
+    if none {
+        check(!text().contains(packed("Your words")), "no learned words: no “Your words” group, and no placeholder")
+        check(buttons().isEmpty, "...and no Remove buttons")
+        print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))"); finish(failures == 0 ? 0 : 1)
+    }
+    // ---- the list ----
+    check(until(6, { text().contains(packed("Your words")) ? true : nil }) != nil, "Settings has a “Your words” group")
+    check(text().contains(packed("Words I treat as yours, so I don’t offer a fix for them. Take one out and I’ll treat it like any other word again.")), "...and says what it is", text())
+    let order = buttons().compactMap { n in n.texts.first { $0.hasPrefix("Remove ") }.map { String($0.dropFirst(7).dropLast(" from your words".count)) } }
+    check(order == madeUpWords, "six rows, sorted, each with its own Remove button", "\(order)")
+    let sizes = buttons().compactMap { frame($0.element) }
+    check(sizes.count == 6 && sizes.allSatisfy { $0.height >= 44 && $0.width >= 44 }, "every Remove button is at least 44 × 44", "\(sizes.map { "\(Int($0.width))×\(Int($0.height))" })")
+    check(nodes(w).filter { $0.role == kAXButtonRole && $0.texts.contains { $0.lowercased().contains("undo") } }.isEmpty, "there is no Undo")
+    let windowsBefore = app.windows.count
+
+    func gone(_ word: String) -> Bool { until(5, { button(word) == nil ? true : nil }) != nil }
+    func confirmation(_ word: String) -> String { "Removed “\(word)”. I’ll offer fixes for it again, and I won’t learn it again unless you keep it." }
+    func onDisk(_ word: String) -> (still: Bool, tombstoned: Bool) {
+        let f = learnedFile(dataDir)
+        return (f.words.contains { $0.lowercased() == word }, f.removed.contains(word))
+    }
+
+    // ---- a click (the accessibility press) ----
+    guard let q = button("quillby") else { check(false, "quillby has a Remove button"); print("UI LOCK: RED (\(failures))"); finish(1) }
+    _ = app.press(q)
+    check(gone("quillby"), "pressing Remove on “quillby”: its row goes")
+    check(until(5, { text().contains(packed(confirmation("quillby"))) ? true : nil }) != nil, "...and one quiet line says what happened", text())
+    var d = (still: true, tombstoned: false)
+    _ = until(5, { d = onDisk("quillby"); return (!d.still && d.tombstoned) ? true : nil })
+    check(!d.still && d.tombstoned, "...the file no longer holds it, and it is tombstoned against re-learning", "\(d)")
+    check(learnedFile(dataDir).words.count == 5, "...and the other five are untouched", "\(learnedFile(dataDir).words)")
+    check(until(3, { focusText().contains("Remove vantor from your words") ? true : nil }) != nil, "...focus lands on the next row's button", focusText())
+    check(app.windows.count == windowsBefore && button("Cancel") == nil && find(w, role: kAXButtonRole, where: { $0 == "Cancel" }) == nil, "...with no dialog, no confirm step")
+
+    // ---- the keyboard: Space, then Return, on the focused button ----
+    app.key(49, " ")
+    check(gone("vantor"), "Space on the focused Remove removes that word")
+    check(until(3, { focusText().contains("Remove zorbo from your words") ? true : nil }) != nil, "...focus moves on to the next row", focusText())
+    app.key(36, "\r")
+    check(gone("zorbo"), "Return on a focused Remove removes it too")
+    // ---- the rest, down to none ----
+    for word in ["brinkle", "krutrimish", "mopsy"] {
+        if let b = button(word) { _ = app.press(b) } else { check(false, "\(word) still has its button") }
+        check(gone(word), "removing “\(word)”")
+    }
+    check(until(5, { text().contains(packed("Your words")) ? nil : true }) != nil, "with none left the group is gone, with no placeholder")
+    check(until(3, { focusText().contains("Corrections") ? true : nil }) != nil, "...and focus lands on the Corrections switch", focusText())
+    let f = learnedFile(dataDir)
+    check(f.words.isEmpty && Set(f.removed) == Set(madeUpWords), "the file holds none, and all six are tombstoned", "\(f)")
+    // (LEXICON_REMOVE is logged only with debug logging on, so the file above is the proof;
+    // here: no save ever failed.)
+    check(!app.logText.contains("LEXICON_SAVE_FAILED"), "no save of the words file failed", "")
+    check(macDictionaryStamp() == dictionaryBefore, "the macOS dictionary was never touched", "\(dictionaryBefore) → \(macDictionaryStamp())")
+    if failures > 0 { for l in app.logText.components(separatedBy: "\n") where l.contains("LEXICON") { print("  log: \(l.prefix(200))") } }
+    print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))")
+    finish(failures == 0 ? 0 : 1)
+}
+if mode.hasPrefix("words") { wordsLock(none: mode == "words_none") }
 if mode == "clean" || mode == "s_carry" { try cleanLock(carry: mode == "s_carry") }
 if let plan = speedPlan[mode] { speedLock(plan) }
 if mode == "demo_real" {

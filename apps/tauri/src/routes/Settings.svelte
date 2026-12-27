@@ -27,6 +27,7 @@
   import { resolveVariant, loadSpellingPref } from "../lib/locale";
   import { showSpeed } from "../lib/previewSettings";
   import { speedCopy } from "../lib/progressCopy";
+  import { yourWordsCopy } from "../lib/yourWordsCopy";
 
   // ---- Language — the active English spelling, resolved from the system
   // locale (or an override in lib/locale). Read-only by design: no picker
@@ -104,8 +105,62 @@
     });
   }
 
+  // ---- Your words — the words Jordan treats as the person's own (learned by quiet
+  // auto-grow, or kept). Read-only list from learned_lexicon.json; Remove asks the
+  // engine (the sole writer), which tombstones the word so it isn't quietly
+  // re-learned. Nothing is ever sent to macOS: every word stays inside Jordan.
+  interface TeachReport {
+    action: string;
+    word: string;
+    ok: boolean;
+    message: string;
+  }
+  let words: string[] = [];
+  let wordsState: "loading" | "ok" | "unreadable" = "loading";
+  let removingIndex = -1;
+  function loadWords() {
+    return invoke<string[]>("read_learned_lexicon")
+      .then((w) => {
+        words = [...w].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+        wordsState = "ok";
+      })
+      .catch(() => {
+        wordsState = "unreadable";
+      });
+  }
+  function removeWord(word: string, index: number) {
+    removingIndex = index;
+    invoke("remove_word", { word }).catch(() => flashConfirm(yourWordsCopy.notRemoved));
+  }
+  /** The engine answered a Remove: say so, refresh, and keep focus where it helps. */
+  async function onTeachReport(r: TeachReport) {
+    if (r.action !== "remove") return;
+    const at = removingIndex;
+    removingIndex = -1;
+    if (!r.ok) {
+      flashConfirm(r.message || yourWordsCopy.notRemoved);
+      return;
+    }
+    await loadWords();
+    flashConfirm(yourWordsCopy.removed(r.word));
+    await tick();
+    // The next word's button; the last one's neighbour; or, with none left, the
+    // control that now follows the group.
+    const buttons = document.querySelectorAll<HTMLButtonElement>(".words .word-remove");
+    if (buttons.length) buttons[Math.min(Math.max(at, 0), buttons.length - 1)].focus();
+    else document.querySelector<HTMLButtonElement>('[aria-label="Corrections"]')?.focus();
+  }
+
   onMount(() => {
     loadLoginItem();
+    loadWords();
+    const offTeach = listen<TeachReport>("lexicon://changed", (e) => {
+      if (e.payload) onTeachReport(e.payload);
+    });
+    // Quiet auto-grow can add a word while Settings is open.
+    const offSnap = listen("engine://learned-snapshot", () => {
+      if (removingIndex < 0) loadWords();
+    });
     invoke<{ enabled: boolean }>("read_resolution_diary")
       .then((s) => (diaryEnabled = !!s?.enabled))
       .catch(() => {});
@@ -122,6 +177,8 @@
     return () => {
       off.then((f) => f());
       offDiary.then((f) => f());
+      offTeach.then((f) => f());
+      offSnap.then((f) => f());
     };
   });
 
@@ -328,6 +385,32 @@
 
 <!-- 4) Your Typing Data — one caption above the button; Restore / Delete sit as
      two discreet links directly beneath it, on one row. -->
+<!-- Your words — only when there is something to say: nothing learned = no group.
+     An unreadable list says so (never an empty-looking list). -->
+{#if wordsState === "unreadable"}
+  <section class="group">
+    <h2 class="group-label">{yourWordsCopy.label}</h2>
+    <p class="group-sub">{yourWordsCopy.unreadable}</p>
+  </section>
+{:else if wordsState === "ok" && words.length > 0}
+  <section class="group" aria-labelledby="your-words-h">
+    <h2 class="group-label" id="your-words-h">{yourWordsCopy.label}</h2>
+    <p class="group-sub">{yourWordsCopy.sub}</p>
+    <ul class="words">
+      {#each words as w, i (w)}
+        <li class="word">
+          <span class="word-text">{w}</span>
+          <button
+            class="word-remove"
+            aria-label={yourWordsCopy.removeLabel(w)}
+            on:click={() => removeWord(w, i)}>{yourWordsCopy.remove}</button
+          >
+        </li>
+      {/each}
+    </ul>
+  </section>
+{/if}
+
 <section class="group">
   <h2 class="group-label">Your Typing Data</h2>
   <p class="group-sub">
@@ -694,5 +777,52 @@
   }
   .dlg-spacer {
     flex: 1;
+  }
+
+  /* ---- your words: a bounded list (about five rows), 44px rows and buttons ---- */
+  .words {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    max-height: 15rem;
+    overflow-y: auto;
+    border: 1px solid var(--hairline);
+    border-radius: 9px;
+  }
+  .word {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    min-height: 44px;
+    padding: 0 0.4rem 0 0.85rem;
+  }
+  .word + .word {
+    border-top: 1px solid var(--hairline);
+  }
+  .word-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    font-size: 0.95rem;
+  }
+  .word-remove {
+    flex-shrink: 0;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 0.9rem;
+    font: inherit;
+    font-size: 0.9rem;
+    color: var(--link);
+    background: transparent;
+    border: none;
+    border-radius: 7px;
+    cursor: pointer;
+  }
+  .word-remove:hover {
+    text-decoration: underline;
+  }
+  .word-remove:focus {
+    outline: 3px solid var(--focus-ring);
+    outline-offset: -3px;
   }
 </style>

@@ -180,11 +180,9 @@ struct LearnedLexiconFile {
     /// lane never re-learns a word the user said is not theirs. Absent in older files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     removed: Vec<String>,
-    /// Words Jordan itself taught the macOS spellchecker (Keep). Remembered so
-    /// Remove / Reset / Delete-everything / Restore can un-teach exactly those — and
-    /// never touch a word the user added to the system dictionary on their own.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    os_taught: Vec<String>,
+    // Older files also carried `os_taught` (words an earlier build taught the macOS
+    // spellchecker). Jordan no longer writes to that dictionary at all; the key is
+    // simply ignored on read and is not written back.
 }
 
 /// Everything `learned_lexicon.json` holds. `pinned` / `removed` are lowercase.
@@ -193,7 +191,6 @@ pub struct LearnedState {
     pub words: Vec<LexiconProposal>,
     pub pinned: Vec<String>,
     pub removed: Vec<String>,
-    pub os_taught: Vec<String>,
 }
 
 /// Strip surrounding matched quotes from a captured word so a quoted token
@@ -255,7 +252,6 @@ pub fn save_learned_state(path: &std::path::Path, state: &LearnedState) -> std::
         words: state.words.clone(),
         pinned: state.pinned.clone(),
         removed: state.removed.clone(),
-        os_taught: state.os_taught.clone(),
     };
     let bytes = serde_json::to_vec_pretty(&file)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -277,7 +273,7 @@ pub fn load_learned_state(path: &std::path::Path) -> LearnedState {
     };
     match serde_json::from_slice::<LearnedLexiconFile>(&bytes) {
         Ok(f) if f.version == LEARNED_LEXICON_FILE_VERSION => {
-            LearnedState { words: f.words, pinned: f.pinned, removed: f.removed, os_taught: f.os_taught }
+            LearnedState { words: f.words, pinned: f.pinned, removed: f.removed }
         }
         Ok(f) => {
             if f.version > LEARNED_LEXICON_FILE_VERSION {
@@ -574,8 +570,6 @@ pub struct LexiconProposer {
     /// Words the user explicitly **removed** (lowercase) — a tombstone: the silent
     /// auto-grow lane never re-learns them. Cleared by Keep.
     removed: HashSet<String>,
-    /// Words Jordan taught the macOS spellchecker (exact casing as taught).
-    os_taught: std::collections::BTreeSet<String>,
 }
 
 impl std::fmt::Debug for LexiconProposer {
@@ -635,7 +629,6 @@ impl LexiconProposer {
             dirty: false,
             pinned: HashSet::new(),
             removed: HashSet::new(),
-            os_taught: std::collections::BTreeSet::new(),
         }
     }
 
@@ -897,6 +890,18 @@ impl LexiconProposer {
     /// Net: the newer confirmation wins, matching the brief's
     /// "Krutkrim demotes once Krutrim confirms" semantic.
     fn re_evaluate_all_proposals(&mut self) -> bool {
+        self.re_evaluate_proposals(false)
+    }
+
+    /// The same re-check, but a word that is already `Confirmed` is never demoted.
+    /// Remove uses this: pressing Remove on one word may free another that it was
+    /// holding back (a promotion), but it must never make a different word leave the
+    /// person's list (a demotion would drop it from the file with no tombstone).
+    fn re_evaluate_promote_only(&mut self) -> bool {
+        self.re_evaluate_proposals(true)
+    }
+
+    fn re_evaluate_proposals(&mut self, promote_only: bool) -> bool {
         let mut words: Vec<(String, u64)> = self
             .proposals
             .iter()
@@ -933,7 +938,10 @@ impl LexiconProposer {
             p.plausibility = signal.plausibility;
             p.proximity = signal.proximity;
             p.norvig_freq = norvig_freq;
-            if new_tier != prev_tier {
+            let demotes_confirmed = promote_only
+                && matches!(prev_tier, ProposalTier::Confirmed)
+                && !matches!(new_tier, ProposalTier::Confirmed);
+            if new_tier != prev_tier && !demotes_confirmed {
                 p.tier = new_tier;
                 any_changed = true;
                 self.sync_learned_against_current(&word);
@@ -985,7 +993,6 @@ impl LexiconProposer {
         self.learned_at_ms.clear();
         self.pinned.clear();
         self.removed.clear();
-        self.os_taught.clear();
         self.lex.clear_learned();
         // The persisted file must follow the wipe, or a restart would bring
         // the reset words straight back.
@@ -1075,7 +1082,6 @@ impl LexiconProposer {
             words: self.confirmed_proposals(),
             pinned,
             removed,
-            os_taught: self.os_taught.iter().cloned().collect(),
         }
     }
 
@@ -1094,12 +1100,6 @@ impl LexiconProposer {
                 self.pinned.insert(k);
             }
         }
-        for w in &state.os_taught {
-            let w = clean_learned_word(w);
-            if !w.is_empty() {
-                self.os_taught.insert(w);
-            }
-        }
         let report = self.restore_confirmed(state.words);
         // A pinned word with no saved proposal (hand-edited / partial file) is still
         // the user's word: synthesize it so it is learned and persists.
@@ -1113,30 +1113,6 @@ impl LexiconProposer {
             let _ = self.keep_word(&k, 0);
         }
         report
-    }
-
-    /// Record that Jordan taught the macOS spellchecker `word` (call only after the
-    /// OS accepted it). Persisted, so a later Remove/Reset can un-teach it.
-    pub fn mark_os_taught(&mut self, word: &str) {
-        let w = clean_learned_word(word);
-        if !w.is_empty() && self.os_taught.insert(w) {
-            self.dirty = true;
-        }
-    }
-
-    /// Forget that Jordan taught the OS `word` (call after un-teaching it).
-    pub fn clear_os_taught(&mut self, word: &str) {
-        let w = clean_learned_word(word);
-        let before = self.os_taught.len();
-        self.os_taught.retain(|x| !x.eq_ignore_ascii_case(&w));
-        if self.os_taught.len() != before {
-            self.dirty = true;
-        }
-    }
-
-    /// The words Jordan taught the macOS spellchecker, sorted.
-    pub fn os_taught_words(&self) -> Vec<String> {
-        self.os_taught.iter().cloned().collect()
     }
 
     pub fn is_pinned(&self, word: &str) -> bool {
@@ -1214,7 +1190,7 @@ impl LexiconProposer {
         self.removed.insert(key);
         self.dirty = true;
         for _ in 0..MAX_RE_EVAL_ITERATIONS {
-            if !self.re_evaluate_all_proposals() {
+            if !self.re_evaluate_promote_only() {
                 break;
             }
         }
@@ -3204,6 +3180,68 @@ mod tests {
         p.forget_word("wprd").unwrap();
         assert!(matches!(classify("wprd", "word", &store, lex, &mm), PatternReadiness::Suggest { .. }));
         assert!(shadow_convergence_scan("wprd", lex, &mm).convergent);
+    }
+
+    /// Remove is surgical: pressing it on one word drops ONLY that word. The words
+    /// below (`mopsy`, `zorbo`: within two edits of common words and not in the
+    /// dictionary themselves; `vantor`: splits into known words) would fail today's
+    /// eligibility checks if the whole list were re-checked — so the lock first proves
+    /// the fixture is sensitive (a full re-check demotes them), then that Remove does
+    /// not.
+    #[test]
+    fn remove_drops_only_the_pressed_word_and_never_another() {
+        let _g = serial_setup();
+        let path = scratch_path("surgical");
+        let lex = Lexicon::shared();
+        let mk = |w: &str, id: u64| LexiconProposal {
+            word: w.to_string(),
+            lane: Lane::Fast,
+            motor_verdict: MotorVerdict::Clean,
+            tier: ProposalTier::Confirmed,
+            occasions: 9,
+            last_motor_evidence: Some(0.0),
+            last_record_id: id,
+            last_seen_ms: 1_000,
+            plausibility: -2.5,
+            proximity: ProximityVerdict::FarFromKnown,
+            norvig_freq: 0,
+            version: LEXICON_PROPOSAL_VERSION,
+        };
+        let words = ["brinkle", "glorptix", "mopsy", "vantor", "zorbo"];
+        let build = || {
+            lex.clear_learned();
+            let mut p = LexiconProposer::new();
+            let r = p.restore_confirmed(words.iter().enumerate().map(|(i, w)| mk(w, i as u64 + 1)).collect());
+            assert_eq!(r.restored, 5);
+            p
+        };
+        let confirmed = |p: &LexiconProposer| -> Vec<String> {
+            p.confirmed_proposals().into_iter().map(|c| c.word).collect()
+        };
+
+        // Sensitivity: the full re-check (what a new word's credit runs) DOES drop some of them.
+        let mut probe = build();
+        while probe.re_evaluate_all_proposals() {}
+        assert!(
+            confirmed(&probe).len() < 5,
+            "fixture must be one a full re-check would drop, or this lock proves nothing: {:?}",
+            confirmed(&probe)
+        );
+
+        // The lock: Remove one word; every other word survives, in memory, in the live
+        // lexicon and in the file.
+        let mut p = build();
+        assert_eq!(p.forget_word("brinkle").unwrap(), "brinkle");
+        assert_eq!(confirmed(&p), vec!["glorptix", "mopsy", "vantor", "zorbo"], "only brinkle left the list");
+        for w in ["glorptix", "mopsy", "vantor", "zorbo"] {
+            assert!(lex.is_learned(w), "{w} must still be a learned word after removing another");
+        }
+        assert!(!lex.is_learned("brinkle"));
+        persist_state(&mut p, &path);
+        let mut on_disk = read_learned_words(&path);
+        on_disk.sort();
+        assert_eq!(on_disk, vec!["glorptix", "mopsy", "vantor", "zorbo"], "and the file agrees");
+        assert!(!p.is_pinned("brinkle"));
     }
 
     #[test]
