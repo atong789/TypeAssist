@@ -18,12 +18,12 @@ mod engine;
 mod login_item;
 #[cfg(target_os = "macos")]
 mod menu_focus;
-mod os_dictionary;
 #[cfg(test)]
 mod privacy_lock;
 #[allow(dead_code)] // `read_rows` is for analysis and tests
 mod reach_store;
 mod reach_shadow;
+mod your_words_lock;
 mod consent_lock;
 mod progress_glance;
 mod finger_speed;

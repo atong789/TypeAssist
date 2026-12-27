@@ -14,6 +14,10 @@
 #   ./run.sh --view [APP]       which view the dropdown shows, from the person's own data
 #   ./run.sh --demo-view earned|new [APP]   leave the dropdown open on an earned / a new history
 #   ./run.sh --demo-rich [APP]  leave the richer report open on made-up data for a person
+#   ./run.sh --words [APP]      the "Your words" group in Settings (Remove): six made-up
+#                               learned words, click / Space / Return, the file, the log, focus,
+#                               and the macOS dictionary left alone; plus the empty case.
+#                               RED on a build without the control and on one where Remove does nothing.
 #   ./run.sh --pass=NAME [APP]  one pass only, while fixing
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -26,6 +30,7 @@ case "${1:-}" in
     --demo-real) mode=demoreal; export UILOCK_DATA="$2"; shift 2 ;;
     --demo-view) mode=demoview; kind=${2:-earned}; shift 2 ;;
     --demo-rich) mode=demo; shift ;;
+    --words) mode=words; shift ;;
     --sabotage|--probe|--build) mode=${1#--}; shift ;;
     --pass=*) mode=one; one=${1#--pass=}; shift ;;
 esac
@@ -82,6 +87,12 @@ case $mode in
                 clean) name='a replaced sandbox starts clean: switch off again' ;;
             esac
             echo "===== pass: $name"
+            pass $fixture || status=1
+        done ;;
+    words)
+        status=0
+        for fixture in words words_none; do
+            echo "===== pass: Your words ($fixture)"
             pass $fixture || status=1
         done ;;
     rich)
