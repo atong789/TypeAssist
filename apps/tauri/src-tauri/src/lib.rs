@@ -925,9 +925,10 @@ async fn read_pattern_outcomes(app: AppHandle) -> Result<progress_reads::Pattern
 }
 
 /// Tauri command: **Keep** — "this word is mine". Adds it to the learned lexicon as a
-/// pinned known word (Jordan stops offering a fix for it) and teaches the macOS
-/// spellchecker so its red squiggle goes. Writes no diary row. Engine-routed (sole
-/// writer); emits `lexicon://changed` (a `TeachReport`) + `engine://learned-snapshot`.
+/// pinned known word (Jordan stops offering a fix for it). Settings calls it only for
+/// Undo after an unpin. Jordan never writes to the macOS dictionary. Writes no diary
+/// row. Engine-routed (sole writer); emits `lexicon://changed` (a `TeachReport`) +
+/// `engine://learned-snapshot`.
 #[tauri::command]
 fn keep_word(word: String, app: AppHandle) -> Result<(), String> {
     let sender = app

@@ -1272,8 +1272,10 @@ func wordsLock(none: Bool) -> Never {
     if let t = until(6, { find(w, role: kAXRadioButtonRole, where: { $0 == "Settings" }) }) { _ = app.press(t) }
     wait(1.5)
     func text() -> String { packed(screenText(w)) }
-    func button(_ word: String) -> Node? { find(w, role: kAXButtonRole, where: { $0 == "Remove \(word) from your words" }) }
-    func buttons() -> [Node] { nodes(w).filter { $0.role == kAXButtonRole && $0.texts.contains { $0.hasPrefix("Remove ") && $0.hasSuffix(" from your words") } } }
+    func button(_ word: String) -> Node? { find(w, role: kAXButtonRole, where: { $0 == "Unpin \(word)" }) }
+    func buttons() -> [Node] { nodes(w).filter { $0.role == kAXButtonRole && $0.texts.contains { $0.hasPrefix("Unpin ") } } }
+    func undoButton() -> Node? { find(w, role: kAXButtonRole, where: { $0 == "Undo" }) }
+    func order() -> [String] { buttons().compactMap { n in n.texts.first { $0.hasPrefix("Unpin ") }.map { String($0.dropFirst(6)) } } }
     func focusText() -> String {
         guard let f = attr(app.ax, kAXFocusedUIElementAttribute) else { return "" }
         let e = f as! AXUIElement
@@ -1282,57 +1284,93 @@ func wordsLock(none: Bool) -> Never {
     _ = until(8, { text().contains(packed("Your Typing Data")) ? true : nil })
     check(text().contains(packed("Your Typing Data")), "Settings has loaded")
     if none {
-        check(!text().contains(packed("Your words")), "no learned words: no “Your words” group, and no placeholder")
-        check(buttons().isEmpty, "...and no Remove buttons")
+        check(!text().contains(packed("Words Jordan learned")), "no learned words: no “Words Jordan learned” group, and no placeholder")
+        check(buttons().isEmpty && undoButton() == nil, "...and no pins and no Undo")
         print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))"); finish(failures == 0 ? 0 : 1)
     }
+    func unpinnedLine(_ word: String) -> String { "Unpinned “\(word)”. I’ll offer fixes for it again, and I won’t learn it again." }
+    func restoredLine(_ word: String) -> String { "Put “\(word)” back. I won’t correct it." }
+    func gone(_ word: String) -> Bool { until(5, { button(word) == nil ? true : nil }) != nil }
+    func back(_ word: String) -> Bool { until(5, { button(word) != nil ? true : nil }) != nil }
+    func said(_ line: String) -> Bool { until(5, { text().contains(packed(line)) ? true : nil }) != nil }
+    func file(_ dir: URL) -> (words: Set<String>, pinned: Set<String>, removed: Set<String>) {
+        guard let d = try? Data(contentsOf: dir.appendingPathComponent("learned_lexicon.json")),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return ([], [], []) }
+        let ws = (o["words"] as? [[String: Any]] ?? []).compactMap { $0["word"] as? String }
+        return (Set(ws), Set(o["pinned"] as? [String] ?? []), Set(o["removed"] as? [String] ?? []))
+    }
+    func fileIs(_ words: Set<String>, pinned: Set<String>? = nil, removed: Set<String>) -> Bool {
+        until(5, { () -> Bool? in
+            let f = file(dataDir)
+            return f.words == words && f.removed == removed && (pinned == nil || f.pinned == pinned!) ? true : nil
+        }) != nil
+    }
+    let all = Set(madeUpWords)
+
     // ---- the list ----
-    check(until(6, { text().contains(packed("Your words")) ? true : nil }) != nil, "Settings has a “Your words” group")
-    check(text().contains(packed("Words I treat as yours, so I don’t offer a fix for them. Take one out and I’ll treat it like any other word again.")), "...and says what it is", text())
-    let order = buttons().compactMap { n in n.texts.first { $0.hasPrefix("Remove ") }.map { String($0.dropFirst(7).dropLast(" from your words".count)) } }
-    check(order == madeUpWords, "six rows, sorted, each with its own Remove button", "\(order)")
+    check(until(6, { text().contains(packed("Words Jordan learned")) ? true : nil }) != nil, "Settings has a “Words Jordan learned” group")
+    check(text().contains(packed("Words I’ve learned from your typing and no longer correct. Unpin one to drop it.")), "...with the sub-line", text())
+    check(order() == madeUpWords, "six rows, sorted, each with its own pin", "\(order())")
     let sizes = buttons().compactMap { frame($0.element) }
-    check(sizes.count == 6 && sizes.allSatisfy { $0.height >= 44 && $0.width >= 44 }, "every Remove button is at least 44 × 44", "\(sizes.map { "\(Int($0.width))×\(Int($0.height))" })")
-    check(nodes(w).filter { $0.role == kAXButtonRole && $0.texts.contains { $0.lowercased().contains("undo") } }.isEmpty, "there is no Undo")
+    check(sizes.count == 6 && sizes.allSatisfy { $0.height >= 44 && $0.width >= 44 }, "every pin is at least 44 × 44", "\(sizes.map { "\(Int($0.width))×\(Int($0.height))" })")
+    check(nodes(w).filter { $0.role == kAXButtonRole && $0.texts.contains { $0.hasPrefix("Remove ") } }.isEmpty, "no “Remove” text buttons any more")
+    check(undoButton() == nil, "no Undo until something is unpinned")
     let windowsBefore = app.windows.count
 
-    func gone(_ word: String) -> Bool { until(5, { button(word) == nil ? true : nil }) != nil }
-    func confirmation(_ word: String) -> String { "Removed “\(word)”. I’ll offer fixes for it again, and I won’t learn it again unless you keep it." }
-    func onDisk(_ word: String) -> (still: Bool, tombstoned: Bool) {
-        let f = learnedFile(dataDir)
-        return (f.words.contains { $0.lowercased() == word }, f.removed.contains(word))
-    }
-
-    // ---- a click (the accessibility press) ----
-    guard let q = button("quillby") else { check(false, "quillby has a Remove button"); print("UI LOCK: RED (\(failures))"); finish(1) }
+    // ---- unpin by click: quillby leaves the list and the file; Undo appears ----
+    guard let q = button("quillby") else { check(false, "quillby has a pin"); print("UI LOCK: RED (\(failures))"); finish(1) }
     _ = app.press(q)
-    check(gone("quillby"), "pressing Remove on “quillby”: its row goes")
-    check(until(5, { text().contains(packed(confirmation("quillby"))) ? true : nil }) != nil, "...and one quiet line says what happened", text())
-    var d = (still: true, tombstoned: false)
-    _ = until(5, { d = onDisk("quillby"); return (!d.still && d.tombstoned) ? true : nil })
-    check(!d.still && d.tombstoned, "...the file no longer holds it, and it is tombstoned against re-learning", "\(d)")
-    check(learnedFile(dataDir).words.count == 5, "...and the other five are untouched", "\(learnedFile(dataDir).words)")
-    check(until(3, { focusText().contains("Remove vantor from your words") ? true : nil }) != nil, "...focus lands on the next row's button", focusText())
-    check(app.windows.count == windowsBefore && button("Cancel") == nil && find(w, role: kAXButtonRole, where: { $0 == "Cancel" }) == nil, "...with no dialog, no confirm step")
+    check(gone("quillby"), "unpinning “quillby”: its row goes")
+    check(said(unpinnedLine("quillby")), "...and one quiet line says what happened", text())
+    let u = until(3, { undoButton() })
+    check(u != nil && (u.flatMap { frame($0.element) }.map { $0.height >= 44 && $0.width >= 44 } ?? false), "...with an Undo button at least 44 × 44")
+    check(fileIs(all.subtracting(["quillby"]), removed: ["quillby"]), "...the file no longer holds it, it is tombstoned, and the other five are untouched", "\(file(dataDir))")
+    check(until(3, { focusText().contains("Unpin vantor") ? true : nil }) != nil, "...focus lands on the next row's pin", focusText())
+    check(app.windows.count == windowsBefore && find(w, role: kAXButtonRole, where: { $0 == "Cancel" }) == nil, "...with no dialog, no confirm step")
 
-    // ---- the keyboard: Space, then Return, on the focused button ----
+    // ---- Undo: it comes back, pinned, and NOBODY ELSE leaves ----
+    if let u = undoButton() { _ = app.press(u) } else { check(false, "Undo is there to press") }
+    check(back("quillby"), "Undo: “quillby” is back")
+    check(order() == madeUpWords, "...in its sorted place, and all six rows are still listed", "\(order())")
+    check(said(restoredLine("quillby")), "...with one quiet line", text())
+    check(fileIs(all, pinned: ["quillby"], removed: []), "...the file holds all six, quillby is pinned and its tombstone is gone — no other word left", "\(file(dataDir))")
+    check(until(3, { undoButton() == nil ? true : nil }) != nil, "...and Undo is gone")
+    check(until(3, { focusText().contains("Unpin quillby") ? true : nil }) != nil, "...focus lands on its pin", focusText())
+
+    // ---- the keyboard: Space unpins; Shift+Tab from the first row reaches Undo; Return undoes ----
     app.key(49, " ")
-    check(gone("vantor"), "Space on the focused Remove removes that word")
-    check(until(3, { focusText().contains("Remove zorbo from your words") ? true : nil }) != nil, "...focus moves on to the next row", focusText())
+    check(gone("quillby"), "Space on the focused pin unpins it")
+    if let first = button("brinkle") { AXUIElementSetAttributeValue(first.element, kAXFocusedAttribute as CFString, kCFBooleanTrue) }
+    wait(0.4)
+    app.key(48, "\t", shift: true)
+    check(until(3, { focusText().contains("Undo") ? true : nil }) != nil, "Shift+Tab from the first row reaches Undo", focusText())
     app.key(36, "\r")
-    check(gone("zorbo"), "Return on a focused Remove removes it too")
-    // ---- the rest, down to none ----
-    for word in ["brinkle", "krutrimish", "mopsy"] {
-        if let b = button(word) { _ = app.press(b) } else { check(false, "\(word) still has its button") }
-        check(gone(word), "removing “\(word)”")
+    check(back("quillby"), "Return on Undo puts it back")
+    check(fileIs(all, pinned: ["quillby"], removed: []), "...and again no other word left", "\(file(dataDir))")
+
+    // ---- the window: Undo is up for a while, then gone; the word stays unpinned ----
+    if let z = button("zorbo") { _ = app.press(z) } else { check(false, "zorbo has a pin") }
+    check(gone("zorbo"), "unpinning “zorbo”")
+    wait(3)
+    check(undoButton() != nil, "Undo is still there a few seconds later")
+    check(until(12, { undoButton() == nil ? true : nil }) != nil, "...and gone after about ten seconds")
+    check(button("zorbo") == nil && fileIs(all.subtracting(["zorbo"]), removed: ["zorbo"]), "...the word stays unpinned", "\(file(dataDir))")
+
+    // ---- down to none: the group stays only for Undo ----
+    for word in ["brinkle", "krutrimish", "mopsy", "quillby"] {
+        if let b = button(word) { _ = app.press(b) } else { check(false, "\(word) still has its pin") }
+        check(gone(word), "unpinning “\(word)”")
     }
-    check(until(5, { text().contains(packed("Your words")) ? nil : true }) != nil, "with none left the group is gone, with no placeholder")
-    check(until(3, { focusText().contains("Corrections") ? true : nil }) != nil, "...and focus lands on the Corrections switch", focusText())
-    let f = learnedFile(dataDir)
-    check(f.words.isEmpty && Set(f.removed) == Set(madeUpWords), "the file holds none, and all six are tombstoned", "\(f)")
-    // (LEXICON_REMOVE is logged only with debug logging on, so the file above is the proof;
-    // here: no save ever failed.)
-    check(!app.logText.contains("LEXICON_SAVE_FAILED"), "no save of the words file failed", "")
+    if let b = button("vantor") { _ = app.press(b) } else { check(false, "vantor still has its pin") }
+    check(gone("vantor"), "unpinning the last word, “vantor”")
+    check(buttons().isEmpty && undoButton() != nil && text().contains(packed("Words Jordan learned")), "with none left the group stays only to offer Undo")
+    check(until(3, { focusText().contains("Undo") ? true : nil }) != nil, "...and focus is on Undo", focusText())
+    check(fileIs([], removed: all), "the file holds none and all six are tombstoned", "\(file(dataDir))")
+    if let u = undoButton() { _ = app.press(u) }
+    check(back("vantor"), "Undo brings the last word back")
+    check(fileIs(["vantor"], pinned: ["vantor"], removed: all.subtracting(["vantor"])), "...pinned, with its tombstone cleared", "\(file(dataDir))")
+    check(until(8, { text().contains(packed("Put “vantor” back")) ? nil : true }) != nil, "...and the note goes by itself")
+    check(!app.logText.contains("LEXICON_SAVE_FAILED"), "no save of the words file failed")
     check(macDictionaryStamp() == dictionaryBefore, "the macOS dictionary was never touched", "\(dictionaryBefore) → \(macDictionaryStamp())")
     if failures > 0 { for l in app.logText.components(separatedBy: "\n") where l.contains("LEXICON") { print("  log: \(l.prefix(200))") } }
     print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))")
