@@ -1165,8 +1165,11 @@ impl LexiconProposer {
         self.learned_at_ms.insert(key, now);
         self.lex.learn(&word);
         self.dirty = true;
+        // Promote-only, like Remove: pinning one word may free another it was holding
+        // back, but it must never make a different word leave the person's list (this is
+        // also what Undo after an unpin runs).
         for _ in 0..MAX_RE_EVAL_ITERATIONS {
-            if !self.re_evaluate_all_proposals() {
+            if !self.re_evaluate_promote_only() {
                 break;
             }
         }
@@ -3242,6 +3245,68 @@ mod tests {
         on_disk.sort();
         assert_eq!(on_disk, vec!["glorptix", "mopsy", "vantor", "zorbo"], "and the file agrees");
         assert!(!p.is_pinned("brinkle"));
+    }
+
+    /// Keep (and so Undo after an unpin) is surgical too: it pins the one word and
+    /// clears its tombstone, and every OTHER word stays exactly where it was. Same
+    /// fixture as the Remove lock — a full re-check drops `mopsy`, `vantor`, `zorbo`.
+    #[test]
+    fn keep_and_unpin_then_undo_never_drop_another_word() {
+        let _g = serial_setup();
+        let lex = Lexicon::shared();
+        let mk = |w: &str, id: u64| LexiconProposal {
+            word: w.to_string(),
+            lane: Lane::Fast,
+            motor_verdict: MotorVerdict::Clean,
+            tier: ProposalTier::Confirmed,
+            occasions: 9,
+            last_motor_evidence: Some(0.0),
+            last_record_id: id,
+            last_seen_ms: 1_000,
+            plausibility: -2.5,
+            proximity: ProximityVerdict::FarFromKnown,
+            norvig_freq: 0,
+            version: LEXICON_PROPOSAL_VERSION,
+        };
+        let words = ["brinkle", "glorptix", "mopsy", "teh", "vantor", "zorbo"];
+        let build = || {
+            lex.clear_learned();
+            let mut p = LexiconProposer::new();
+            let r = p.restore_confirmed(words.iter().enumerate().map(|(i, w)| mk(w, i as u64 + 1)).collect());
+            assert_eq!(r.restored, 6);
+            p
+        };
+        let confirmed = |p: &LexiconProposer| -> Vec<String> {
+            p.confirmed_proposals().into_iter().map(|c| c.word).collect()
+        };
+        let others = ["brinkle", "glorptix", "mopsy", "vantor", "zorbo"];
+
+        // Sensitivity: the full re-check run by a Keep WOULD drop some of these.
+        let mut probe = build();
+        probe.keep_word("teh", 5).unwrap();
+        while probe.re_evaluate_all_proposals() {}
+        assert!(confirmed(&probe).len() < 6, "fixture must be one a full re-check drops: {:?}", confirmed(&probe));
+
+        // unpin + Undo: the exact sequence the Settings screen runs.
+        let mut p = build();
+        p.forget_word("teh").unwrap();
+        assert_eq!(confirmed(&p), vec!["brinkle", "glorptix", "mopsy", "vantor", "zorbo"], "unpin took only teh");
+        p.keep_word("teh", 9).unwrap();
+        assert_eq!(confirmed(&p), vec!["brinkle", "glorptix", "mopsy", "teh", "vantor", "zorbo"], "Undo put teh back and dropped nobody");
+        assert!(p.is_pinned("teh") && !p.is_removed("teh"), "Undo pins it and clears the tombstone");
+        for w in others {
+            assert!(lex.is_learned(w), "{w} must survive an unpin + Undo");
+        }
+
+        // A plain Keep of a word already in the list, and of a brand-new word.
+        let mut p = build();
+        p.keep_word("mopsy", 7).unwrap();
+        p.keep_word("newword", 8).unwrap();
+        let c = confirmed(&p);
+        for w in words {
+            assert!(c.iter().any(|x| x == w), "{w} must survive a Keep: {c:?}");
+        }
+        assert!(c.iter().any(|x| x == "newword") && p.is_pinned("newword"));
     }
 
     #[test]

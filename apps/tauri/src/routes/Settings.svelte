@@ -27,7 +27,7 @@
   import { resolveVariant, loadSpellingPref } from "../lib/locale";
   import { showSpeed } from "../lib/previewSettings";
   import { speedCopy } from "../lib/progressCopy";
-  import { yourWordsCopy } from "../lib/yourWordsCopy";
+  import { yourWordsCopy, UNDO_MS, NOTE_MS } from "../lib/yourWordsCopy";
 
   // ---- Language — the active English spelling, resolved from the system
   // locale (or an override in lib/locale). Read-only by design: no picker
@@ -118,6 +118,20 @@
   let words: string[] = [];
   let wordsState: "loading" | "ok" | "unreadable" = "loading";
   let removingIndex = -1;
+  let restoringWord = "";
+  // The group's own quiet line: what just happened, and (for an unpin) Undo.
+  let wordsNote = "";
+  let undoWord = "";
+  let noteTimer: ReturnType<typeof setTimeout>;
+  function showNote(msg: string, undo = "", ms = NOTE_MS) {
+    wordsNote = msg;
+    undoWord = undo;
+    clearTimeout(noteTimer);
+    noteTimer = setTimeout(() => {
+      wordsNote = "";
+      undoWord = "";
+    }, ms);
+  }
   function loadWords() {
     return invoke<string[]>("read_learned_lexicon")
       .then((w) => {
@@ -128,27 +142,53 @@
         wordsState = "unreadable";
       });
   }
+  /** Unpin = Remove (the engine drops it and tombstones it so it isn't re-learned). */
   function removeWord(word: string, index: number) {
     removingIndex = index;
-    invoke("remove_word", { word }).catch(() => flashConfirm(yourWordsCopy.notRemoved));
+    invoke("remove_word", { word }).catch(() => showNote(yourWordsCopy.notUnpinned));
   }
-  /** The engine answered a Remove: say so, refresh, and keep focus where it helps. */
+  /** Undo: put the word straight back through the engine's existing pin command. */
+  function undoRemove() {
+    const word = undoWord;
+    if (!word) return;
+    restoringWord = word;
+    invoke("keep_word", { word }).catch(() => {
+      restoringWord = "";
+      showNote(yourWordsCopy.notRestored);
+    });
+  }
+  /** The engine answered: say so, refresh, and keep focus where it helps. */
   async function onTeachReport(r: TeachReport) {
+    if (r.action === "keep") {
+      if (restoringWord !== r.word) return;
+      restoringWord = "";
+      if (!r.ok) {
+        showNote(r.message || yourWordsCopy.notRestored);
+        return;
+      }
+      await loadWords();
+      showNote(yourWordsCopy.restored(r.word));
+      await tick();
+      document
+        .querySelector<HTMLButtonElement>(`.words .word-remove[data-word="${CSS.escape(r.word)}"]`)
+        ?.focus();
+      return;
+    }
     if (r.action !== "remove") return;
     const at = removingIndex;
     removingIndex = -1;
     if (!r.ok) {
-      flashConfirm(r.message || yourWordsCopy.notRemoved);
+      showNote(r.message || yourWordsCopy.notUnpinned);
       return;
     }
     await loadWords();
-    flashConfirm(yourWordsCopy.removed(r.word));
+    showNote(yourWordsCopy.unpinned(r.word), r.word, UNDO_MS);
     await tick();
-    // The next word's button; the last one's neighbour; or, with none left, the
-    // control that now follows the group.
+    // The next word's pin; the last one's neighbour; or, with none left, Undo (the
+    // one control left in the group).
     const buttons = document.querySelectorAll<HTMLButtonElement>(".words .word-remove");
     if (buttons.length) buttons[Math.min(Math.max(at, 0), buttons.length - 1)].focus();
-    else document.querySelector<HTMLButtonElement>('[aria-label="Corrections"]')?.focus();
+    else document.querySelector<HTMLButtonElement>(".word-undo")?.focus();
   }
 
   onMount(() => {
@@ -159,7 +199,7 @@
     });
     // Quiet auto-grow can add a word while Settings is open.
     const offSnap = listen("engine://learned-snapshot", () => {
-      if (removingIndex < 0) loadWords();
+      if (removingIndex < 0 && !restoringWord) loadWords();
     });
     invoke<{ enabled: boolean }>("read_resolution_diary")
       .then((s) => (diaryEnabled = !!s?.enabled))
@@ -179,6 +219,7 @@
       offDiary.then((f) => f());
       offTeach.then((f) => f());
       offSnap.then((f) => f());
+      clearTimeout(noteTimer);
     };
   });
 
@@ -385,29 +426,48 @@
 
 <!-- 4) Your Typing Data — one caption above the button; Restore / Delete sit as
      two discreet links directly beneath it, on one row. -->
-<!-- Your words — only when there is something to say: nothing learned = no group.
-     An unreadable list says so (never an empty-looking list). -->
+<!-- Words Jordan learned — only when there is something to say: nothing learned (and
+     nothing just unpinned) = no group. An unreadable list says so (never an empty-looking
+     list). -->
 {#if wordsState === "unreadable"}
   <section class="group">
     <h2 class="group-label">{yourWordsCopy.label}</h2>
     <p class="group-sub">{yourWordsCopy.unreadable}</p>
   </section>
-{:else if wordsState === "ok" && words.length > 0}
+{:else if wordsState === "ok" && (words.length > 0 || wordsNote)}
   <section class="group" aria-labelledby="your-words-h">
     <h2 class="group-label" id="your-words-h">{yourWordsCopy.label}</h2>
     <p class="group-sub">{yourWordsCopy.sub}</p>
-    <ul class="words">
-      {#each words as w, i (w)}
-        <li class="word">
-          <span class="word-text">{w}</span>
-          <button
-            class="word-remove"
-            aria-label={yourWordsCopy.removeLabel(w)}
-            on:click={() => removeWord(w, i)}>{yourWordsCopy.remove}</button
-          >
-        </li>
-      {/each}
-    </ul>
+    {#if wordsNote}
+      <p class="words-note" role="status">
+        <span>{wordsNote}</span>
+        {#if undoWord}
+          <button class="word-undo" on:click={undoRemove}>{yourWordsCopy.undo}</button>
+        {/if}
+      </p>
+    {/if}
+    {#if words.length > 0}
+      <ul class="words">
+        {#each words as w, i (w)}
+          <li class="word">
+            <span class="word-text">{w}</span>
+            <button
+              class="word-remove"
+              data-word={w}
+              aria-label={yourWordsCopy.unpinLabel(w)}
+              title={yourWordsCopy.unpinLabel(w)}
+              on:click={() => removeWord(w, i)}
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="currentColor"
+                ><path
+                  d="M16 3a1 1 0 0 1 .7 1.7L15.4 6l1.8 5.1a2 2 0 0 1 .1.7V13H13v7l-1 2-1-2v-7H6.7v-1.2a2 2 0 0 1 .1-.7L8.6 6 7.3 4.7A1 1 0 0 1 8 3h8z"
+                /></svg
+              >
+            </button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
   </section>
 {/if}
 
@@ -807,6 +867,36 @@
   }
   .word-remove {
     flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 0.5rem;
+    color: var(--link);
+    background: transparent;
+    border: none;
+    border-radius: 7px;
+    cursor: pointer;
+  }
+  .word-remove:hover {
+    background: var(--hairline);
+  }
+  .word-remove:focus {
+    outline: 3px solid var(--focus-ring);
+    outline-offset: -3px;
+  }
+  .words-note {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    margin: 0 0 0.5rem;
+    font-size: 0.9rem;
+    color: var(--text-secondary);
+  }
+  .word-undo {
+    flex-shrink: 0;
     min-width: 44px;
     min-height: 44px;
     padding: 0 0.9rem;
@@ -818,10 +908,10 @@
     border-radius: 7px;
     cursor: pointer;
   }
-  .word-remove:hover {
+  .word-undo:hover {
     text-decoration: underline;
   }
-  .word-remove:focus {
+  .word-undo:focus {
     outline: 3px solid var(--focus-ring);
     outline-offset: -3px;
   }

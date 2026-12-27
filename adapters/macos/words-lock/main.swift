@@ -8,7 +8,7 @@
 //
 //   driver <textedit-pid> <app-pid> <step>...
 //   steps:  type:<letters and spaces>   del:<n>   wait:<seconds>   cues
-//           settings   remove:<word>
+//           settings   remove:<word> (presses "Unpin <word>")   undo
 import AppKit
 
 setvbuf(stdout, nil, _IONBF, 0)
@@ -121,9 +121,15 @@ for step in CommandLine.arguments.dropFirst(3) {
         if let t = until(6, { find(w, role: kAXRadioButtonRole, where: { $0 == "Settings" }) }) { AXUIElementPerformAction(t, kAXPressAction as CFString) }
         wait(1.5)
         print("SETTINGS open")
+    case "undo":
+        guard let w = settingsWindow() else { print("UNDO no settings window"); exit(4) }
+        guard let b = until(6, { find(w, role: kAXButtonRole, where: { $0 == "Undo" }) }) else { print("UNDO no button"); exit(5) }
+        let ok = AXUIElementPerformAction(b, kAXPressAction as CFString) == .success
+        wait(1.5)
+        print("UNDO pressed=\(ok)")
     case "remove":
         guard let w = settingsWindow() else { print("REMOVE no settings window"); exit(4) }
-        let label = "Remove \(arg) from your words"
+        let label = "Unpin \(arg)"
         guard let b = until(6, { find(w, role: kAXButtonRole, where: { $0 == label }) }) else { print("REMOVE no button \"\(label)\""); exit(5) }
         let ok = AXUIElementPerformAction(b, kAXPressAction as CFString) == .success
         wait(1.5)

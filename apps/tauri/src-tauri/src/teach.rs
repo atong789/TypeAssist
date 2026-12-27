@@ -222,6 +222,58 @@ mod tests {
         assert!(!std::fs::read_to_string(&path).unwrap().contains("os_taught"));
     }
 
+    /// What the Settings screen runs: unpin a word (Remove), then Undo (Keep). Every
+    /// OTHER listed word must still be in the file afterwards, even words a full
+    /// re-check would drop (near a common word, or splitting into known words).
+    #[test]
+    fn unpin_then_undo_leaves_every_other_word_in_the_file() {
+        use correction_engine::{
+            Lane, LexiconProposal, MotorVerdict, ProposalTier, ProximityVerdict, LEXICON_PROPOSAL_VERSION,
+        };
+        let (_g, dir, mut p) = setup("undo");
+        let path = dir.join("learned_lexicon.json");
+        let words = ["brinkle", "mopsy", "quillby", "teh", "vantor", "zorbo"];
+        let saved: Vec<LexiconProposal> = words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| LexiconProposal {
+                word: w.to_string(),
+                lane: Lane::Fast,
+                motor_verdict: MotorVerdict::Clean,
+                tier: ProposalTier::Confirmed,
+                occasions: 9,
+                last_motor_evidence: Some(0.0),
+                last_record_id: i as u64 + 1,
+                last_seen_ms: 1_000,
+                plausibility: -2.5,
+                proximity: ProximityVerdict::FarFromKnown,
+                norvig_freq: 0,
+                version: LEXICON_PROPOSAL_VERSION,
+            })
+            .collect();
+        assert_eq!(p.restore_confirmed(saved).restored, 6);
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        let r = remove_word(&mut p, Some(&path), "teh");
+        assert!(r.ok);
+        assert_eq!(
+            sorted(read_learned_words(&path)),
+            vec!["brinkle", "mopsy", "quillby", "vantor", "zorbo"],
+            "the unpin took only teh"
+        );
+        let r = keep_word(&mut p, Some(&path), "teh", 9);
+        assert!(r.ok);
+        assert_eq!(
+            sorted(read_learned_words(&path)),
+            vec!["brinkle", "mopsy", "quillby", "teh", "vantor", "zorbo"],
+            "Undo put teh back and every other word is still in the file"
+        );
+        let st = load_learned_state(&path);
+        assert!(st.pinned.contains(&"teh".to_string()) && !st.removed.contains(&"teh".to_string()));
+    }
+
     #[test]
     fn variant_spelling_is_refused_not_silently_kept() {
         let (_g, dir, mut p) = setup("variant");

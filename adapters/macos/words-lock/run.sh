@@ -7,8 +7,10 @@
 #   CONTROL      a non-word with one obvious fix (`thibg`) DOES raise the bubble, so
 #                this setup can see a bubble at all
 #   SILENT       `teh`, while learned: no cue window, bubble count unchanged
-#   REMOVED      Settings ▸ Your words ▸ Remove “teh”: the file no longer holds it
-#                and it is tombstoned
+#   UNDONE       Settings ▸ Words Jordan learned ▸ unpin “teh”, Undo at once: teh is back,
+#                pinned, not tombstoned, and no other word left
+#   SILENT-AFTER-UNDO   `teh` again: still no bubble
+#   REMOVED      unpin “teh” for good: the file no longer holds it and it is tombstoned
 #   RETURNS      `teh` again: the bubble comes back (count +1, a cue window)
 #
 #   ./run.sh [APP]            must be GREEN (APP = a build with the Remove control)
@@ -108,22 +110,40 @@ s2="$(shown)"
 ok=0; [ "$s2" = "$s1" ] && [ "${c2:-0}" = 0 ] && ok=1
 check SILENT "$ok" "bubbles shown stays $s1 -> $s2, cue windows: ${c2:-?}"
 
-# ---- Settings ▸ Your words ▸ Remove “teh” -----------------------------------------------
-if [ -z "$sab" ]; then
-    out="$(drv settings remove:teh 2>&1)"; echo "  ... $(echo "$out" | tr '\n' ' ')"
-else
-    echo "  ... --sabotage: Remove is never pressed"
-fi
-read -r removed tomb <<<"$(python3 - "$data/learned_lexicon.json" <<'PY'
+# ---- Settings ▸ Words Jordan learned ▸ unpin “teh”, then Undo straight away ---------------
+pyread() { python3 - "$data/learned_lexicon.json" <<'PY'
 import json,sys
 try:
     d=json.load(open(sys.argv[1]))
-    print(0 if any(w["word"].lower()=="teh" for w in d.get("words",[])) else 1, 1 if "teh" in d.get("removed",[]) else 0)
-except Exception: print("0 0")
+    w=[x["word"].lower() for x in d.get("words",[])]
+    print(1 if "teh" in w else 0, 1 if "teh" in d.get("removed",[]) else 0, 1 if "teh" in d.get("pinned",[]) else 0, 1 if ("zorbo" in w and "quillby" in w) else 0)
+except Exception: print("0 0 0 0")
 PY
-)"
-ok=0; [ "$removed" = 1 ] && [ "$tomb" = 1 ] && ok=1
-check REMOVED "$ok" "teh gone from the learned file: $removed, tombstoned: $tomb"
+}
+if [ -z "$sab" ]; then
+    out="$(drv settings remove:teh undo 2>&1)"; echo "  ... $(echo "$out" | tr '\n' ' ')"
+else
+    echo "  ... --sabotage: nothing is pressed in Settings"
+    drv wait:2 >/dev/null || exit 2
+fi
+read -r inlist tomb pinned others <<<"$(pyread)"
+ok=0; if [ -z "$sab" ]; then [ "$inlist" = 1 ] && [ "$tomb" = 0 ] && [ "$pinned" = 1 ] && [ "$others" = 1 ] && ok=1; else ok=1; fi
+check UNDONE "$ok" "after unpin + Undo: teh in the file: $inlist, tombstoned: $tomb, pinned: $pinned, the other words still there: $others"
+s2a="$(shown)"
+c2b="$(drv type:"here is teh " wait:1.5 cues | cuesof)"
+drv wait:5 >/dev/null || exit 2
+s2b="$(shown)"
+ok=0; [ "$s2b" = "$s2a" ] && [ "${c2b:-0}" = 0 ] && ok=1
+check SILENT-AFTER-UNDO "$ok" "bubbles shown stays $s2a -> $s2b, cue windows: ${c2b:-?}"
+
+# ---- unpin “teh” for good ---------------------------------------------------------------------
+if [ -z "$sab" ]; then
+    out="$(drv remove:teh 2>&1)"; echo "  ... $(echo "$out" | tr '\n' ' ')"
+fi
+read -r inlist tomb pinned others <<<"$(pyread)"
+removed=$((1 - inlist))
+ok=0; [ "$removed" = 1 ] && [ "$tomb" = 1 ] && [ "$others" = 1 ] && ok=1
+check REMOVED "$ok" "teh gone from the learned file: $removed, tombstoned: $tomb, the other words still there: $others"
 
 # ---- teh again: the fix returns -----------------------------------------------------------
 s3a="$(shown)"
