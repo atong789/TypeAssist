@@ -91,7 +91,7 @@ case $mode in
         done ;;
     words)
         status=0
-        for fixture in words words_none; do
+        for fixture in words words_none words_case; do
             echo "===== pass: Your words ($fixture)"
             pass $fixture || status=1
         done ;;

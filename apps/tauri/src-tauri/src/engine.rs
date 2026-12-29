@@ -3634,7 +3634,9 @@ fn emit_proposal_change<R: Runtime>(
         );
     }
     if update.learned_set_changed {
-        let _ = app.emit(EVT_LEARNED_SNAPSHOT, proposer.learned_snapshot());
+        // Announced by the 1 s tick AFTER the file is written: a screen re-reads the
+        // file on this event, and the write lands up to a second later than the change.
+        proposer.announce_when_saved();
     }
 }
 
@@ -4132,13 +4134,14 @@ pub fn spawn<R: Runtime>(
             let report = proposer.restore_state(correction_engine::load_learned_state(p));
             lex_last_persisted = report.restored;
             lex_restored_at_start = report.restored as u64;
-            if report.skipped > 0 {
+            if report.skipped > 0 || report.merged > 0 {
                 proposer.mark_dirty();
             }
             tracing::info!(
-                "LEXICON_LOADED restored={} skipped={} path={:?}",
+                "LEXICON_LOADED restored={} skipped={} merged={} path={:?}",
                 report.restored,
                 report.skipped,
+                report.merged,
                 p
             );
         }
@@ -6645,7 +6648,7 @@ pub fn spawn<R: Runtime>(
                                             correction_engine::load_learned_state(p),
                                         );
                                         lex_last_persisted = report.restored;
-                                        if report.skipped > 0 {
+                                        if report.skipped > 0 || report.merged > 0 {
                                             proposer.mark_dirty();
                                         } else {
                                             proposer.take_dirty();
@@ -6935,6 +6938,10 @@ pub fn spawn<R: Runtime>(
                         &mut funnel,
                         &mut lex_last_persisted,
                     );
+                    // …and only now tell the screens: the file holds the change.
+                    if proposer.take_announce(learned_lexicon_path.is_some()) {
+                        let _ = app_handle.emit(EVT_LEARNED_SNAPSHOT, proposer.learned_snapshot());
+                    }
 
                     // Phase 1 guesser accuracy scoreboard: same cadence, its own
                     // file. Observe-only — measurement, no injection.

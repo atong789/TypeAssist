@@ -197,6 +197,12 @@ pub struct LearnedState {
 /// (`'LooopClothing'`, `"word"`, `“word”`) is stored as the word itself. Repeats for
 /// nested pairs; leaves a lone/unmatched quote alone (`'tis`, `James'`) — those are
 /// part of the word. Trims whitespace first. Pure.
+/// The proposer's key for a word: quotes stripped, lowercased. Every case form of a
+/// word (`Feb`, `FEB`, `feb`) maps to the same key, so they are one proposal.
+pub fn key_of(raw: &str) -> String {
+    clean_learned_word(raw).to_ascii_lowercase()
+}
+
 pub fn clean_learned_word(raw: &str) -> String {
     let mut s = raw.trim();
     loop {
@@ -230,6 +236,9 @@ pub enum TeachError {
 pub struct RestoreReport {
     pub restored: usize,
     pub skipped: usize,
+    /// Entries folded into another by case (`FEB` + `Feb` → one): the higher tally
+    /// is kept, never the sum.
+    pub merged: usize,
 }
 
 /// Durably write the confirmed words (atomic write via [`crate::persist`]) with no
@@ -304,14 +313,28 @@ pub fn read_learned_words(path: &std::path::Path) -> Vec<String> {
     };
     match serde_json::from_slice::<LearnedLexiconFile>(&bytes) {
         Ok(f) if f.version == LEARNED_LEXICON_FILE_VERSION => {
-            let mut words: Vec<String> = f
-                .words
-                .into_iter()
-                .map(|p| clean_learned_word(&p.word))
-                .filter(|w| !w.is_empty())
-                .collect();
+            // One entry per word whatever its case (a file from before case forms were
+            // merged can hold `FEB` and `Feb`): the higher tally's form is shown, the
+            // first in the file on a tie — the same rule as a restart.
+            let mut by_key: std::collections::HashMap<String, (u32, String)> = std::collections::HashMap::new();
+            for p in f.words {
+                let w = clean_learned_word(&p.word);
+                if w.is_empty() {
+                    continue;
+                }
+                match by_key.entry(w.to_ascii_lowercase()) {
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        if p.occasions > e.get().0 {
+                            e.insert((p.occasions, w));
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert((p.occasions, w));
+                    }
+                }
+            }
+            let mut words: Vec<String> = by_key.into_values().map(|(_, w)| w).collect();
             words.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
-            words.dedup();
             words
         }
         _ => Vec::new(),
@@ -456,9 +479,10 @@ impl CasingBaseline {
 /// "why would (or wouldn't) this word promote?"
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LexiconProposal {
-    /// Case-preserved core text. Lexicon membership is case-insensitive
-    /// (see [`crate::Lexicon`]) but the proposer keys per case-preserved
-    /// form so the panel renders `"Soumyo"` distinctly from `"soumyo"`.
+    /// The **first-seen** case form of the word (`"Feb"` stays `"Feb"` however it is
+    /// typed later). Lexicon membership and the proposer's evidence are both
+    /// case-insensitive: every case form of a word is ONE proposal, keyed by its
+    /// lowercase (see [`key_of`]).
     pub word: String,
     pub lane: Lane,
     pub motor_verdict: MotorVerdict,
@@ -560,10 +584,19 @@ pub struct LexiconProposer {
     /// credited on resume — the user wants them excluded, not
     /// deferred. Default `false` (learning active).
     credit_paused: bool,
+    /// Lowercase keys that have had an occasion typed in a form that is NOT all-caps.
+    /// An acronym-shaped entry keeps the acronym carve-outs only while every occasion
+    /// was all-caps; one mixed form puts it under the ordinary (stricter) gates, so
+    /// merging case forms never makes learning easier. In memory only.
+    non_caps: HashSet<String>,
     /// The learned (`Confirmed`) set changed since the host last persisted it.
     /// Set on any learn/unlearn and on [`Self::reset_all`]; the host clears it
     /// with [`Self::take_dirty`] when it writes `learned_lexicon.json`.
     dirty: bool,
+    /// The learned set changed and the host has not yet told the screens. The host
+    /// announces it only AFTER the file is written (see [`Self::take_announce`]), so a
+    /// screen that re-reads the file on the announcement always sees the change.
+    announce_pending: bool,
     /// Words the user explicitly **kept** (lowercase). Pinned `Confirmed`: no
     /// eligibility gate, re-evaluation or retraction can demote or remove them.
     pinned: HashSet<String>,
@@ -626,6 +659,8 @@ impl LexiconProposer {
             casing_word_weight: 0.0,
             learned_at_ms: HashMap::new(),
             credit_paused: false,
+            non_caps: HashSet::new(),
+            announce_pending: false,
             dirty: false,
             pinned: HashSet::new(),
             removed: HashSet::new(),
@@ -700,7 +735,7 @@ impl LexiconProposer {
     }
 
     pub fn get(&self, word: &str) -> Option<&LexiconProposal> {
-        self.proposals.get(word)
+        self.proposals.get(&key_of(word))
     }
 
     pub fn len(&self) -> usize {
@@ -834,7 +869,9 @@ impl LexiconProposer {
             let curr_proposal = self.proposals.get(&k).cloned();
             let curr_tier = curr_proposal.as_ref().map(|p| p.tier);
             if prev_tier != curr_tier {
-                changes.push((k, curr_proposal));
+                // Report the first-seen form (the key is its lowercase).
+                let shown = curr_proposal.as_ref().map(|p| p.word.clone()).unwrap_or(k);
+                changes.push((shown, curr_proposal));
             }
         }
 
@@ -852,7 +889,7 @@ impl LexiconProposer {
     /// true iff the learned set was mutated. **`&mut self`** —
     /// `learned_at_ms` mutation requires it.
     fn sync_learned_against_current(&mut self, word: &str) -> bool {
-        let (is_confirmed, last_seen_ms) = match self.proposals.get(word) {
+        let (is_confirmed, last_seen_ms) = match self.proposals.get(&key_of(word)) {
             Some(p) => (matches!(p.tier, ProposalTier::Confirmed), p.last_seen_ms),
             None => (false, 0),
         };
@@ -905,24 +942,28 @@ impl LexiconProposer {
         let mut words: Vec<(String, u64)> = self
             .proposals
             .iter()
-            .map(|(w, p)| (w.clone(), p.last_seen_ms))
+            .map(|(k, p)| (k.clone(), p.last_seen_ms))
             .collect();
         words.sort_by_key(|(_, ts)| *ts);
         let rescue_active = self.casing_baseline().rescue_active;
         let mut any_changed = false;
-        for (word, ts) in words {
+        for (key, ts) in words {
+            // The first-seen form (the key is its lowercase): the acronym check reads it.
+            let Some(word) = self.proposals.get(&key).map(|p| p.word.clone()) else { continue };
             // Re-eval: use this proposal's last_seen_ms as the
             // "current word ts" so the newer-wins rule applies
             // consistently with the credit-time evaluation.
             let signal = linguistic_signal(&word, self.lex, ts, &self.learned_at_ms);
             let norvig_freq = self.lex.frequency(&word);
-            let (lane, motor_verdict, occasions, prev_tier) = match self.proposals.get(&word) {
+            let (lane, motor_verdict, occasions, prev_tier) = match self.proposals.get(&key) {
                 Some(p) => (p.lane.clone(), p.motor_verdict, p.occasions, p.tier),
                 None => continue,
             };
-            let pinned = self.pinned.contains(&word.to_ascii_lowercase());
+            let pinned = self.pinned.contains(&key);
+            let non_caps_seen = self.non_caps.contains(&key);
             let new_tier = if pinned { ProposalTier::Confirmed } else { recompute_tier(
                 &word,
+                non_caps_seen,
                 &lane,
                 motor_verdict,
                 signal.plausibility,
@@ -934,7 +975,7 @@ impl LexiconProposer {
             // Persist the recomputed proximity/plausibility even if
             // the tier didn't move — the panel reflects the live
             // verdict.
-            let p = self.proposals.get_mut(&word).unwrap();
+            let p = self.proposals.get_mut(&key).unwrap();
             p.plausibility = signal.plausibility;
             p.proximity = signal.proximity;
             p.norvig_freq = norvig_freq;
@@ -965,6 +1006,7 @@ impl LexiconProposer {
     pub fn clear(&mut self) {
         self.proposals.clear();
         self.record_contributions.clear();
+        self.non_caps.clear();
     }
 
     /// **Reset LEXICON — true engine-side wipe.** Forgets every
@@ -990,6 +1032,7 @@ impl LexiconProposer {
     pub fn reset_all(&mut self) {
         self.proposals.clear();
         self.record_contributions.clear();
+        self.non_caps.clear();
         self.learned_at_ms.clear();
         self.pinned.clear();
         self.removed.clear();
@@ -1020,6 +1063,23 @@ impl LexiconProposer {
     /// entries that no longer belong, so disk is brought back in line).
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
+    }
+
+    /// Note that the learned set changed and the screens should be told once it is saved.
+    pub fn announce_when_saved(&mut self) {
+        self.announce_pending = true;
+    }
+
+    /// True (once) when a change is waiting to be announced AND it is safe to: the file
+    /// is written (`!dirty`), or there is nowhere to write it (`can_save == false`).
+    /// While a write is still owed (or failing) the announcement waits, so a reader is
+    /// never told about a change the file does not yet hold.
+    pub fn take_announce(&mut self, can_save: bool) -> bool {
+        if self.announce_pending && (!self.dirty || !can_save) {
+            self.announce_pending = false;
+            return true;
+        }
+        false
     }
 
     /// True iff the learned set changed since the last call; clears the flag.
@@ -1055,17 +1115,28 @@ impl LexiconProposer {
                 || (!pinned && self.lex.is_in_clean(&p.word))
                 || crate::spelling_variant::is_variant_word(&p.word)
                 || self.removed.contains(&key)
-                || self.proposals.keys().any(|w| w.eq_ignore_ascii_case(&p.word))
             {
                 report.skipped += 1;
                 self.dirty = true; // disk still holds an entry that no longer belongs
                 continue;
             }
+            if let Some(held) = self.proposals.get(&key) {
+                // The same word in another case (`FEB` and `Feb`, from before case forms
+                // were merged): ONE entry. The higher tally wins (never the sum); a tie
+                // keeps the first. The file is rewritten so the duplicate is gone.
+                report.merged += 1;
+                self.dirty = true;
+                if p.occasions > held.occasions {
+                    p.tier = ProposalTier::Confirmed;
+                    self.learned_at_ms.insert(key.clone(), p.last_seen_ms);
+                    self.proposals.insert(key, p);
+                }
+                continue;
+            }
             p.tier = ProposalTier::Confirmed;
-            self.learned_at_ms
-                .insert(p.word.to_ascii_lowercase(), p.last_seen_ms);
+            self.learned_at_ms.insert(key.clone(), p.last_seen_ms);
             self.lex.learn(&p.word);
-            self.proposals.insert(p.word.clone(), p);
+            self.proposals.insert(key, p);
             report.restored += 1;
         }
         report
@@ -1141,13 +1212,12 @@ impl LexiconProposer {
         self.pinned.insert(key.clone());
         let word = self
             .proposals
-            .keys()
-            .find(|w| w.eq_ignore_ascii_case(&clean))
-            .cloned()
+            .get(&key)
+            .map(|p| p.word.clone())
             .unwrap_or_else(|| clean.clone());
         let signal = linguistic_signal(&word, self.lex, now, &self.learned_at_ms);
         let norvig_freq = self.lex.frequency(&word);
-        let p = self.proposals.entry(word.clone()).or_insert_with(|| LexiconProposal {
+        let p = self.proposals.entry(key.clone()).or_insert_with(|| LexiconProposal {
             word: word.clone(),
             lane: Lane::Fast,
             motor_verdict: MotorVerdict::Clean,
@@ -1187,7 +1257,8 @@ impl LexiconProposer {
         }
         let key = clean.to_ascii_lowercase();
         self.pinned.remove(&key);
-        self.proposals.retain(|w, _| !w.eq_ignore_ascii_case(&clean));
+        self.proposals.remove(&key);
+        self.non_caps.remove(&key);
         self.learned_at_ms.remove(&key);
         self.lex.unlearn(&clean);
         self.removed.insert(key);
@@ -1222,9 +1293,15 @@ impl LexiconProposer {
         } = linguistic_signal(&word, self.lex, last_seen_ms, &self.learned_at_ms);
         let norvig_freq = self.lex.frequency(&word);
         let rescue_active = self.casing_baseline().rescue_active;
-        let pinned = self.pinned.contains(&word.to_ascii_lowercase());
+        let key = word.to_ascii_lowercase();
+        let pinned = self.pinned.contains(&key);
+        // One mixed form is remembered: the acronym carve-outs then no longer apply.
+        if !is_acronym_shape(&word) {
+            self.non_caps.insert(key.clone());
+        }
+        let non_caps_seen = self.non_caps.contains(&key);
 
-        let entry = self.proposals.entry(word.clone()).or_insert_with(|| {
+        let entry = self.proposals.entry(key).or_insert_with(|| {
             LexiconProposal {
                 word: word.clone(),
                 lane: lane.clone(),
@@ -1242,6 +1319,7 @@ impl LexiconProposer {
         });
 
         entry.occasions += 1;
+        // `entry.word` is never overwritten: the first-seen case form stays.
         entry.lane = lane;
         entry.motor_verdict = motor_verdict;
         entry.last_motor_evidence = last_motor_evidence;
@@ -1255,6 +1333,7 @@ impl LexiconProposer {
         } else {
             recompute_tier(
                 &entry.word,
+                non_caps_seen,
                 &entry.lane,
                 entry.motor_verdict,
                 entry.plausibility,
@@ -1270,9 +1349,11 @@ impl LexiconProposer {
         // Resolve the casing baseline BEFORE the mutable borrow on the
         // proposal — `casing_baseline()` borrows &self.
         let rescue_active = self.casing_baseline().rescue_active;
-        let pinned = self.pinned.contains(&word.to_ascii_lowercase());
+        let key = key_of(word);
+        let pinned = self.pinned.contains(&key);
+        let non_caps_seen = self.non_caps.contains(&key);
         let mut should_remove = false;
-        if let Some(p) = self.proposals.get_mut(word) {
+        if let Some(p) = self.proposals.get_mut(&key) {
             // Saturating: a previously-credited Kept must have a count
             // ≥ 1; the saturating sub is just defensive against a
             // double-undo bug we'd rather not crash on.
@@ -1285,6 +1366,7 @@ impl LexiconProposer {
             } else {
                 p.tier = recompute_tier(
                     &p.word,
+                    non_caps_seen,
                     &p.lane,
                     p.motor_verdict,
                     p.plausibility,
@@ -1296,7 +1378,8 @@ impl LexiconProposer {
             }
         }
         if should_remove {
-            self.proposals.remove(word);
+            self.proposals.remove(&key);
+            self.non_caps.remove(&key);
         }
     }
 }
@@ -1404,6 +1487,7 @@ fn is_acronym_shape(text: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn recompute_tier(
     word: &str,
+    non_caps_seen: bool,
     lane: &Lane,
     motor_verdict: MotorVerdict,
     plausibility: f64,
@@ -1419,7 +1503,9 @@ fn recompute_tier(
     // A habitual all-caps typist (or a caps-lock burst) makes every typo
     // look like an acronym; the case-signal isn't informative for them, so
     // we fall back to the lowercase gates.
-    let acronym = is_acronym_shape(word) && rescue_active;
+    // The carve-outs belong to a word only ever typed in all caps: a form that is not
+    // all-caps seen once (`Feb` among the `FEB`s) puts it under the ordinary gates.
+    let acronym = is_acronym_shape(word) && !non_caps_seen && rescue_active;
     let min_len = if acronym {
         MIN_PROMOTABLE_ACRONYM_LEN
     } else {
@@ -3245,6 +3331,160 @@ mod tests {
         on_disk.sort();
         assert_eq!(on_disk, vec!["glorptix", "mopsy", "vantor", "zorbo"], "and the file agrees");
         assert!(!p.is_pinned("brinkle"));
+    }
+
+    /// A change is announced to the screens only once the file holds it: a screen
+    /// re-reads the file on the announcement, so announcing first shows it the old file.
+    #[test]
+    fn a_learned_change_is_announced_only_after_the_file_is_written() {
+        let _g = serial_setup();
+        let path = scratch_path("announce");
+        let mut ledger = DecisionLedger::new();
+        let mut p = LexiconProposer::new();
+        kept_n(&mut p, &mut ledger, "Glorptix", 2);
+        let id = append_fast(&mut ledger, "glorptix", clean_motor("glorptix"));
+        let kept = flip_outcome(&mut ledger, id, Outcome::Kept);
+        let update = p.note_record(&kept);
+        assert!(update.learned_set_changed, "the third occasion learns it");
+        p.announce_when_saved();
+        assert!(!p.take_announce(true), "the file is not written yet: do not announce");
+        assert!(!p.take_announce(true), "and keep waiting while a write is owed");
+        persist_if_dirty(&mut p, &path).unwrap();
+        assert_eq!(read_learned_words(&path), vec!["Glorptix"], "the file holds it");
+        assert!(p.take_announce(true), "now it may be announced");
+        assert!(!p.take_announce(true), "exactly once");
+        // Nowhere to write (no home folder): do not wait forever.
+        p.mark_dirty();
+        p.announce_when_saved();
+        assert!(p.take_announce(false));
+    }
+
+    // ---- One word, however it is cased -------------------------------------
+
+    fn confirmed_words(p: &LexiconProposer) -> Vec<String> {
+        p.confirmed_proposals().into_iter().map(|c| c.word).collect()
+    }
+
+    /// `Glorptix`, `GLORPTIX` and `glorptix` are ONE proposal: their occasions add
+    /// up, the first-seen form is the one shown, and once learned every form is known.
+    #[test]
+    fn case_forms_of_a_word_are_one_proposal_shown_as_first_seen() {
+        let _g = serial_setup();
+        let lex = Lexicon::shared();
+        let mut ledger = DecisionLedger::new();
+        let mut p = LexiconProposer::new();
+        kept_n(&mut p, &mut ledger, "Glorptix", 2);
+        assert!(!lex.is_learned("glorptix"), "two occasions must not learn");
+        kept_n(&mut p, &mut ledger, "GLORPTIX", 1);
+        assert_eq!(p.len(), 1, "one proposal, not one per case form");
+        assert_eq!(confirmed_words(&p), vec!["Glorptix"], "learned at three in total, shown as first seen");
+        for form in ["glorptix", "Glorptix", "GLORPTIX", "gLoRpTiX"] {
+            assert!(lex.is_known(form), "{form} must be known");
+        }
+        kept_n(&mut p, &mut ledger, "glorptix", 2);
+        assert_eq!(p.len(), 1);
+        assert_eq!(confirmed_words(&p), vec!["Glorptix"], "the shown form never changes as it is typed");
+        assert_eq!(p.get("GLORPTIX").map(|x| x.occasions), Some(5), "the tally is shared");
+    }
+
+    /// A Kept that later flips retracts from the shared tally whichever form it was.
+    #[test]
+    fn a_retraction_in_another_case_comes_off_the_same_tally() {
+        let _g = serial_setup();
+        let mut ledger = DecisionLedger::new();
+        let mut p = LexiconProposer::new();
+        kept_n(&mut p, &mut ledger, "Glorptix", 2);
+        let id = append_fast(&mut ledger, "GLORPTIX", clean_motor("GLORPTIX"));
+        let kept = flip_outcome(&mut ledger, id, Outcome::Kept);
+        p.note_record(&kept);
+        assert_eq!(confirmed_words(&p), vec!["Glorptix"]);
+        let corrected = flip_outcome(&mut ledger, id, Outcome::CorrectedToOther);
+        p.note_record(&corrected);
+        assert_eq!(p.get("glorptix").map(|x| x.occasions), Some(2));
+        assert!(confirmed_words(&p).is_empty(), "back under the bar");
+    }
+
+    /// A file from before case forms were merged can hold both. They fold into ONE
+    /// entry: the HIGHER tally wins (never the sum), a tie keeps the first, and a
+    /// second restart gives the same list.
+    #[test]
+    fn a_legacy_file_with_two_cases_restores_as_one_entry_and_stays_that_way() {
+        let _g = serial_setup();
+        let path = scratch_path("case-legacy");
+        let mk = |w: &str, occ: u32| LexiconProposal {
+            word: w.to_string(),
+            lane: Lane::Fast,
+            motor_verdict: MotorVerdict::Clean,
+            tier: ProposalTier::Confirmed,
+            occasions: occ,
+            last_motor_evidence: None,
+            last_record_id: 1,
+            last_seen_ms: 1_000,
+            plausibility: -2.5,
+            proximity: ProximityVerdict::FarFromKnown,
+            norvig_freq: 0,
+            version: LEXICON_PROPOSAL_VERSION,
+        };
+        // Higher tally later in the file: it wins (and its form is shown).
+        let mut p = LexiconProposer::new();
+        let r = p.restore_confirmed(vec![mk("GLORPTIX", 3), mk("Glorptix", 5), mk("Brinkle", 4)]);
+        assert_eq!((r.restored, r.merged, r.skipped), (2, 1, 0));
+        assert_eq!(confirmed_words(&p), vec!["Brinkle", "Glorptix"]);
+        assert_eq!(p.get("glorptix").unwrap().occasions, 5, "the higher tally, not 8");
+        // A tie keeps the first.
+        let mut p2 = LexiconProposer::new();
+        Lexicon::shared().clear_learned();
+        p2.restore_confirmed(vec![mk("GLORPTIX", 3), mk("Glorptix", 3)]);
+        assert_eq!(confirmed_words(&p2), vec!["GLORPTIX"]);
+        // The merged state is what is written, and a restart reads the same list.
+        persist_state(&mut p, &path);
+        assert_eq!(read_learned_words(&path), vec!["Brinkle", "Glorptix"], "no duplicate in the file");
+        Lexicon::shared().clear_learned();
+        let mut again = LexiconProposer::new();
+        let r2 = again.restore_state(load_learned_state(&path));
+        assert_eq!((r2.restored, r2.merged), (2, 0), "nothing left to merge");
+        assert_eq!(confirmed_words(&again), vec!["Brinkle", "Glorptix"]);
+        // The Settings read folds a legacy file too, before the engine has rewritten it.
+        let legacy = scratch_path("case-legacy-read");
+        save_learned_lexicon(&legacy, &[mk("GLORPTIX", 3), mk("Glorptix", 5)]).unwrap();
+        assert_eq!(read_learned_words(&legacy), vec!["Glorptix"]);
+    }
+
+    /// One unpin takes the one entry, in whatever case it is asked for.
+    #[test]
+    fn removing_a_word_takes_it_whatever_the_case() {
+        let _g = serial_setup();
+        let mut ledger = DecisionLedger::new();
+        let mut p = LexiconProposer::new();
+        kept_n(&mut p, &mut ledger, "Glorptix", 3);
+        assert_eq!(p.forget_word("GLORPTIX").unwrap(), "GLORPTIX");
+        assert!(p.is_empty() && p.is_removed("Glorptix"));
+        assert!(!Lexicon::shared().is_known("glorptix"));
+    }
+
+    /// The acronym carve-outs belong to a word only ever typed in ALL CAPS. `BBMP`
+    /// three times keeps them (as before); one `Bbmp` among them puts the word under
+    /// the ordinary gates — merging case forms never makes learning easier.
+    #[test]
+    fn mixed_case_forms_do_not_inherit_the_acronym_carve_outs() {
+        let _g = serial_setup();
+        let mut ledger = DecisionLedger::new();
+        let mut caps = LexiconProposer::new();
+        for _ in 0..100 {
+            caps.note_token_seal(false);
+        }
+        kept_n(&mut caps, &mut ledger, "BBMP", 3);
+        assert_eq!(confirmed_words(&caps), vec!["BBMP"], "all caps: the carve-outs apply, as before");
+
+        Lexicon::shared().clear_learned();
+        let mut mixed = LexiconProposer::new();
+        for _ in 0..100 {
+            mixed.note_token_seal(false);
+        }
+        kept_n(&mut mixed, &mut ledger, "BBMP", 2);
+        kept_n(&mut mixed, &mut ledger, "Bbmp", 1);
+        assert!(confirmed_words(&mixed).is_empty(), "one mixed form: ordinary gates, near-known + no web use holds it");
+        assert!(matches!(mixed.get("bbmp").unwrap().tier, ProposalTier::Held { .. }), "{:?}", mixed.get("bbmp").map(|x| x.tier));
     }
 
     /// Keep (and so Undo after an unpin) is surgical too: it pins the one word and

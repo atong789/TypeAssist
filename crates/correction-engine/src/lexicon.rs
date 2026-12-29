@@ -71,7 +71,10 @@ use crate::spelling_variant::SpellingVariant;
 ///       guarded so a variant word can never re-enter "known" (see
 ///       [`crate::spelling_variant::is_variant_word`] /
 ///       [`crate::LexiconProposer::note_record`]); novel words learn normally.
-pub const LEXICON_VERSION: u32 = 5;
+/// v6 — **calendar abbreviations** ([`CALENDAR_ABBREVIATIONS`]): twelve month
+///       and day short-forms the dictionary lacks are known words, so nobody has
+///       to teach them and `Dec` is no longer offered `deck`.
+pub const LEXICON_VERSION: u32 = 6;
 
 /// Bundled clean spelling dictionary — SCOWL cumulative size-50, en_US
 /// flavour (english-words + american-words + variant_1-words +
@@ -101,6 +104,27 @@ const WORDS_FREQ: &str = include_str!("../lexicon/words_freq.txt");
 /// Stored lowercase so the case-insensitive lookup works for any input case
 /// (`Krutrim`, `KRUTRIM`, `krutrim` all hit).
 const SEED_PROPER_NOUNS: &[&str] = &["krutrim", "zams", "ondc"];
+
+/// Month and day short-forms the bundled dictionary lacks (SCOWL leaves
+/// abbreviations out) although they are very common in typed text — known words,
+/// so a person never has to teach them and Jordan never offers `Dec → deck` or
+/// `Sep → step`. Lowercase; lookups are case-insensitive.
+///
+/// **Inclusion rule, measured:** an abbreviation is listed only if no common word
+/// it could be a one-slip typo of is **30× or more** as frequent as the
+/// abbreviation itself (otherwise a typo is far likelier than the month). The
+/// measured ratios: `jan` 4×, `nov` 7×, `thu` ~1×, the rest under 1× or no
+/// common neighbour. Left out, on purpose: [`CALENDAR_LEFT_OUT`]. Don't move the
+/// line to make a word fit. A known cost: a one-slip typo that lands exactly on a
+/// listed word (`jam` → `jan`, `par` → `apr`) is no longer corrected.
+pub const CALENDAR_ABBREVIATIONS: &[&str] = &[
+    "jan", "feb", "apr", "jun", "jul", "aug", "sep", "oct", "nov", "dec", "thu", "fri",
+];
+
+/// Short-forms deliberately NOT known, with the common word they collide with
+/// (frequency ratio): `tue` → `the` (365×), `mon` → `on` (52×), `sept` → `set`
+/// (33×). Pinned by name so adding one is a decision, not an accident.
+pub const CALENDAR_LEFT_OUT: &[&str] = &["tue", "mon", "sept"];
 
 /// Small fallback frequency for words that are known (clean dict or seed)
 /// but absent from the Norvig freq table. Nonzero so ranking still
@@ -162,6 +186,9 @@ impl Lexicon {
         }
         for &seed in SEED_PROPER_NOUNS {
             clean.insert(seed.to_ascii_lowercase());
+        }
+        for &abbr in CALENDAR_ABBREVIATIONS {
+            clean.insert(abbr.to_ascii_lowercase());
         }
         // Capital-only words (nationalities, languages, religions): known, so a
         // correctly typed `British` is never read as a non-word and mangled into
@@ -385,6 +412,54 @@ const _: () = assert!(LEXICON_VERSION >= 1);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- Calendar abbreviations -----------------------------------------
+
+    /// The added words really are missing from the bundled files (so the list isn't
+    /// redundant), and the left-out ones are still outside the dictionary and the
+    /// list (adding one is a decision).
+    #[test]
+    fn calendar_abbreviations_are_not_already_dictionary_words_and_left_out_stay_out() {
+        let raw: std::collections::HashSet<String> = WORDS_CLEAN
+            .lines()
+            .chain(WORDS_UK.lines())
+            .map(|l| l.trim().to_ascii_lowercase())
+            .collect();
+        for w in CALENDAR_ABBREVIATIONS {
+            assert!(!raw.contains(*w), "{w} is already a dictionary word: drop it from the list");
+        }
+        for w in CALENDAR_LEFT_OUT {
+            assert!(!CALENDAR_ABBREVIATIONS.contains(w), "{w} was left out on purpose (it collides with a far commoner word)");
+            assert!(!Lexicon::load().is_known(w), "{w} must stay unknown");
+        }
+    }
+
+    /// The added words are known in every case, and `Dec` / `Sep` are no longer
+    /// converged on `deck` / `step` — the mis-corrections that started this.
+    #[test]
+    fn calendar_abbreviations_are_known_and_dec_no_longer_offers_deck() {
+        let lex = Lexicon::load();
+        let mm = crate::MotorMap::new();
+        assert_eq!(CALENDAR_ABBREVIATIONS.len(), 12);
+        for w in CALENDAR_ABBREVIATIONS {
+            for form in [w.to_string(), w.to_ascii_uppercase(), format!("{}{}", w[..1].to_ascii_uppercase(), &w[1..])] {
+                assert!(lex.is_known(&form), "{form} must be known");
+                let scan = crate::kill_switch::shadow_convergence_scan(&form, &lex, &mm);
+                assert!(!scan.typed_is_non_word, "{form} must not read as a non-word");
+                assert!(!scan.convergent && scan.target.is_none(), "{form} was converged on {:?}", scan.target);
+            }
+        }
+        for (w, bad) in [("Dec", "deck"), ("Sep", "step")] {
+            let scan = crate::kill_switch::shadow_convergence_scan(w, &lex, &mm);
+            assert!(scan.target.as_deref() != Some(bad) && scan.candidates.iter().all(|c| c != bad), "{w} must no longer offer {bad}");
+        }
+        // The cost is real and bounded: the left-out three keep today's behaviour.
+        assert_eq!(
+            crate::kill_switch::shadow_convergence_scan("tue", &lex, &mm).target.as_deref(),
+            Some("the"),
+            "tue is left out, so a slip of `the` is still caught"
+        );
+    }
 
     // ---- Capital-only words (proper_forms) ------------------------------
 

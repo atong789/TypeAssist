@@ -12,6 +12,10 @@
 #   SILENT-AFTER-UNDO   `teh` again: still no bubble
 #   REMOVED      unpin “teh” for good: the file no longer holds it and it is tombstoned
 #   RETURNS      `teh` again: the bubble comes back (count +1, a cue window)
+#   LIVE-ROW     that word then shows in the open Settings list by itself (no navigation)
+#   HIDDEN-ROW   a word learned while the window is hidden shows when it is re-shown from the tray
+#   ONE-WORD     a made-up word typed in three cases (Glorptix, GLORPTIX, glorptix) is learned
+#                as ONE entry, shown as first seen
 #
 #   ./run.sh [APP]            must be GREEN (APP = a build with the Remove control)
 #   ./run.sh --sabotage [APP] never presses Remove: RETURNS must be RED
@@ -152,6 +156,56 @@ drv wait:4 >/dev/null || exit 2
 s3="$(shown)"
 ok=0; [ "$s3" -gt "$s3a" ] && [ "${c3:-0}" -gt 0 ] && ok=1
 check RETURNS "$ok" "bubbles shown $s3a -> $s3, cue-sized windows seen: ${c3:-?}"
+
+# ---- one word, three cases: ONE entry, shown as first seen ------------------------------------
+# A novel made-up word typed three times (Glorptix, GLORPTIX, glorptix), each given time to
+# settle: the occasions add up, so it is learned once, as ONE entry in the file.
+drv type:"Glorptix " wait:7 type:"GLORPTIX " wait:7 type:"glorptix " wait:8 >/dev/null || exit 2
+read -r entries first confirmed <<<"$(python3 - "$data/learned_lexicon.json" <<'PY'
+import json,sys
+try:
+    d=json.load(open(sys.argv[1]))
+    g=[w for w in d.get("words",[]) if w["word"].lower()=="glorptix"]
+    print(len(g), g[0]["word"] if g else "-", sum(1 for w in g if w.get("tier",{}).get("kind")=="confirmed"))
+except Exception: print("0 - 0")
+PY
+)"
+ok=0; [ "$entries" = 1 ] && [ "$first" = "Glorptix" ] && [ "$confirmed" = 1 ] && ok=1
+check ONE-WORD "$ok" "typed as Glorptix, GLORPTIX, glorptix: entries in the file: $entries (want 1), shown as: $first, confirmed: $confirmed"
+
+# ---- a word learned from live typing shows in the open Settings list ----------------------------
+# The window has stayed open and untouched since the unpin phases (no navigation): the
+# Glorptix just learned must appear in the list by itself. (The learned-snapshot used to
+# be announced before the file was written, so the list re-read the old file and stayed
+# one learn behind.)
+ingrid() { python3 - "$data/learned_lexicon.json" "$1" <<'PY'
+import json,sys
+try: d=json.load(open(sys.argv[1])); print("YES" if any(w["word"].lower()==sys.argv[2] for w in d.get("words",[])) else "no")
+except Exception: print("no")
+PY
+}
+rowsof() { drv rows | grep -o 'ROWS .*' | sed 's/^ROWS //'; }
+seen=no
+for _ in $(seq 1 14); do rowsof | grep -qi glorptix && { seen=yes; break; }; sleep 1; done
+if [ "$(ingrid glorptix)" != YES ]; then
+    check LIVE-ROW 0 "NOT PROVEN: glorptix never reached the file, so the list could not show it"
+else
+    ok=0; [ "$seen" = yes ] && ok=1
+    check LIVE-ROW "$ok" "learned from live typing (in the file), on screen in the open list without navigating: $seen — rows: $(rowsof)"
+fi
+
+# ---- learned while the window is hidden, then re-shown from the tray -----------------------------
+drv close >/dev/null || exit 2
+drv type:"Wuzzlemp " wait:7 type:"WUZZLEMP " wait:7 type:"wuzzlemp " wait:9 >/dev/null || exit 2
+drv tray:"Settings…" >/dev/null 2>&1
+seen=no
+for _ in $(seq 1 6); do rowsof | grep -qi wuzzlemp && { seen=yes; break; }; sleep 1; done
+if [ "$(ingrid wuzzlemp)" != YES ]; then
+    check HIDDEN-ROW 0 "NOT PROVEN: wuzzlemp never reached the file"
+else
+    ok=0; [ "$seen" = yes ] && ok=1
+    check HIDDEN-ROW "$ok" "learned while the window was hidden, then Settings… from the tray: shown: $seen — rows: $(rowsof)"
+fi
 
 [ $status = 0 ] && echo "WORDS LOCK: GREEN" || echo "WORDS LOCK: RED"
 exit $status
