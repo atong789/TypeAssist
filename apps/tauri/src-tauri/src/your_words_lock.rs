@@ -183,3 +183,20 @@ fn an_unpin_is_confirmed_in_the_groups_own_quiet_line_and_the_list_is_re_read() 
     let undo = t.split("if (r.action !== \"remove\") return;").next().unwrap();
     assert!(undo.contains("await loadWords()"));
 }
+
+/// The learned-snapshot announcement follows the file write: `emit_proposal_change`
+/// (the live-learning path) only marks it pending, and the 1 s tick sends it right after
+/// `flush_learned_lexicon`. Announced first, an open Settings re-reads the old file and
+/// stays one learn behind.
+#[test]
+fn live_learning_is_announced_after_the_file_is_written() {
+    let a = ENGINE.find("fn emit_proposal_change<").expect("emit_proposal_change");
+    let b = ENGINE[a..].find("\n}\n").unwrap() + a;
+    let f = strip_comments(&ENGINE[a..b]);
+    assert!(!f.contains("EVT_LEARNED_SNAPSHOT"), "it must not announce before the file is written");
+    assert!(f.contains("proposer.announce_when_saved()"));
+    let tick = ENGINE.find("proposer.take_announce(learned_lexicon_path.is_some())").expect("the tick announces");
+    let flush = ENGINE[..tick].rfind("flush_learned_lexicon(").expect("a flush before it");
+    assert!(tick - flush < 400, "the announcement follows the flush directly");
+    assert!(ENGINE[tick..tick + 300].contains("EVT_LEARNED_SNAPSHOT"));
+}

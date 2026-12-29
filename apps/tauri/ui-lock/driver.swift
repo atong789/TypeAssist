@@ -401,6 +401,18 @@ func writeLearned(_ dir: URL, mode: String) throws {
     let file = dir.appendingPathComponent("learned_lexicon.json")
     if mode == "words_none" { try? FileManager.default.removeItem(at: file); return }
     let ms = Int(Date().timeIntervalSince1970 * 1000)
+    if mode == "words_case" {
+        // A file from before case forms were merged: the same made-up word in two cases
+        // (the higher tally is `Glorptix`), and one ordinary word.
+        let entries: [(String, Int)] = [("GLORPTIX", 3), ("Glorptix", 5), ("krutrimish", 3)]
+        let ws: [[String: Any]] = entries.enumerated().map { i, e in
+            ["word": e.0, "lane": ["kind": "fast"], "motor_verdict": "clean", "tier": ["kind": "confirmed"],
+             "occasions": e.1, "last_motor_evidence": 0.0, "last_record_id": i + 1, "last_seen_ms": ms - 86_400_000,
+             "plausibility": -2.5, "proximity": "far_from_known", "norvig_freq": 0, "version": 4]
+        }
+        try JSONSerialization.data(withJSONObject: ["version": 1, "words": ws]).write(to: file)
+        return
+    }
     let words: [[String: Any]] = madeUpWords.enumerated().map { i, w in
         ["word": w, "lane": ["kind": "fast"], "motor_verdict": "clean", "tier": ["kind": "confirmed"],
          "occasions": 9, "last_motor_evidence": 0.0, "last_record_id": i + 1, "last_seen_ms": ms - 86_400_000,
@@ -1376,6 +1388,43 @@ func wordsLock(none: Bool) -> Never {
     print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))")
     finish(failures == 0 ? 0 : 1)
 }
+
+/// One word in two cases on disk (a file from before case forms were merged) is ONE row
+/// in Settings, before and after the engine has rewritten the file, and one unpin takes it.
+func wordsCaseLock() -> Never {
+    guard app.menu("Open the App"), let w = until(8, { app.window(width: 760...800) }) else {
+        check(false, "Open the App opens the app window"); print("UI LOCK: RED (\(failures))"); finish(1)
+    }
+    AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+    wait(1)
+    if let t = until(6, { find(w, role: kAXRadioButtonRole, where: { $0 == "Settings" }) }) { _ = app.press(t) }
+    wait(1.5)
+    func text() -> String { packed(screenText(w)) }
+    func button(_ word: String) -> Node? { find(w, role: kAXButtonRole, where: { $0 == "Unpin \(word)" }) }
+    func buttons() -> [Node] { nodes(w).filter { $0.role == kAXButtonRole && $0.texts.contains { $0.hasPrefix("Unpin ") } } }
+    func order() -> [String] { buttons().compactMap { n in n.texts.first { $0.hasPrefix("Unpin ") }.map { String($0.dropFirst(6)) } } }
+    func file() -> (words: [String], removed: Set<String>) {
+        guard let d = try? Data(contentsOf: dataDir.appendingPathComponent("learned_lexicon.json")),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return ([], []) }
+        let ws = (o["words"] as? [[String: Any]] ?? []).compactMap { $0["word"] as? String }
+        return (ws, Set(o["removed"] as? [String] ?? []))
+    }
+    _ = until(8, { text().contains(packed("Your Typing Data")) ? true : nil })
+    check(text().contains(packed("Your Typing Data")), "Settings has loaded")
+    check(until(6, { order().count == 2 ? true : nil }) != nil, "two rows, not three: one word in two cases is one row", "\(order())")
+    check(order() == ["Glorptix", "krutrimish"], "...and the shown form is the one with the higher tally", "\(order())")
+    check(until(10, { file().words.count == 2 ? true : nil }) != nil, "the engine rewrote the file with one entry for the word", "\(file())")
+    check(order() == ["Glorptix", "krutrimish"], "...and the list is the same after the rewrite", "\(order())")
+    check(app.logText.contains("merged=1"), "the load log says one entry was merged")
+    if let b = button("Glorptix") { _ = app.press(b) } else { check(false, "Glorptix has a pin") }
+    check(until(5, { button("Glorptix") == nil ? true : nil }) != nil, "unpinning it takes the one row")
+    check(until(5, { let f = file(); return f.words == ["krutrimish"] && f.removed == ["glorptix"] ? true : nil }) != nil,
+          "...both case forms leave the file, with one lowercase tombstone", "\(file())")
+    check(!app.logText.contains("LEXICON_SAVE_FAILED"), "no save of the words file failed")
+    print(failures == 0 ? "UI LOCK: GREEN" : "UI LOCK: RED (\(failures))")
+    finish(failures == 0 ? 0 : 1)
+}
+if mode == "words_case" { wordsCaseLock() }
 if mode.hasPrefix("words") { wordsLock(none: mode == "words_none") }
 if mode == "clean" || mode == "s_carry" { try cleanLock(carry: mode == "s_carry") }
 if let plan = speedPlan[mode] { speedLock(plan) }
