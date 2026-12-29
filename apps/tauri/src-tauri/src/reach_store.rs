@@ -131,7 +131,8 @@ pub struct ReachRow {
     pub n_gated: u32,
     pub ungated: Option<RowTop>,
     pub gated: Option<RowTop>,
-    /// Whether the live lane (`shadow_suggestion`) would have suggested anything.
+    /// Whether a live lane would have offered anything: the learned lane (`shadow_suggestion`)
+    /// or the long-word two-drift offer (one target, six letters or more).
     pub live_lane_would_suggest: bool,
     pub verdict: Verdict,
     /// Did each lane's pick equal the corrected-to word? `None` when kept (no

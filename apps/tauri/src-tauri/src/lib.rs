@@ -23,6 +23,7 @@ mod privacy_lock;
 #[allow(dead_code)] // `read_rows` is for analysis and tests
 mod reach_store;
 mod reach_shadow;
+mod two_drift_fire;
 mod your_words_lock;
 mod consent_lock;
 mod progress_glance;

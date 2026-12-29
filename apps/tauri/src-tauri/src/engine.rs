@@ -752,6 +752,47 @@ struct PendingSuggestion {
     span_edit: Option<SpanEdit>,
 }
 
+/// What the seal knew when it queued a long-word two-drift job. The worker's answer is
+/// shown only while ALL of it is still true: no key since (the funnel's keystroke count
+/// and the last-input time are unchanged), the line and caret are as they were, and the
+/// word is still the last one sealed. A click, app switch or focus change clears the
+/// line, so it fails the same check. Anything else and the answer is dropped, counted.
+#[derive(Debug, Clone)]
+struct LateSeal {
+    seq: u64,
+    /// The word as typed (quotes stripped), original case.
+    typed: String,
+    keys: u64,
+    last_input: Instant,
+    line_len: usize,
+    caret: usize,
+    word_start: usize,
+    boundary: char,
+    word_len: usize,
+    word_end: usize,
+    lead: String,
+    trail: String,
+    outer_trail_len: usize,
+}
+
+/// The state the answer is checked against.
+#[derive(Debug, Clone, Copy)]
+struct LateNow {
+    keys: u64,
+    last_input: Instant,
+    line_len: usize,
+    caret: usize,
+    last_word_start: Option<usize>,
+}
+
+fn late_seal_holds(ls: &LateSeal, now: &LateNow) -> bool {
+    now.keys == ls.keys
+        && now.last_input == ls.last_input
+        && now.line_len == ls.line_len
+        && now.caret == ls.caret
+        && now.last_word_start == Some(ls.word_start)
+}
+
 /// How long a suggestion stays up if the user neither accepts (Shift) nor types —
 /// the generous "window." Sized for the target user, who types slowly: long
 /// enough to notice + accept, short enough that an ignored one doesn't overstay.
@@ -990,6 +1031,51 @@ fn bubble_key(s: &str) -> String {
         .map(normalize_word)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Show a suggestion as the bubble: emit it, count it, remember it as pending.
+/// The ONE place a bubble is shown, for the suggestion decided at the seal and for the
+/// long-word two-drift offer that arrives a moment later. Returns the time (ms) the
+/// event was handed to the UI.
+#[allow(clippy::too_many_arguments)]
+fn show_suggestion<R: Runtime>(
+    app: &AppHandle<R>,
+    ps: PendingSuggestion,
+    fire_meta: &str,
+    tally: &mut DailyTally,
+    funnel: &mut Funnel,
+    ledger: &mut DecisionLedger,
+    bubbles: &mut BubbleLedger,
+    word_patterns: &mut WordPatternStore,
+    pending: &mut Option<PendingSuggestion>,
+) -> u64 {
+    // Indices are case-independent (positions are the same whatever the casing) —
+    // compare the lowercased forms so a leading capital doesn't throw the alignment off.
+    let highlight = highlight_indices(&ps.typed, &ps.target);
+    let _ = app.emit(
+        EVT_CORRECTION_SUGGESTED,
+        CorrectionSuggestedEvent {
+            typed: ps.typed.clone(),
+            target: ps.target.clone(),
+            highlight,
+        },
+    );
+    let t2 = now_ms();
+    tally.add_bubble_shown();
+    if ps.span_edit.is_none() && ps.typed != ps.target && ps.typed.eq_ignore_ascii_case(&ps.target) {
+        funnel.case_shown += 1;
+    }
+    // A word it was offered for never counts toward learning it.
+    ledger.set_bubble_offered(&ps.typed, true);
+    if ps.span_edit.is_some() {
+        bubbles.drift.note_offered();
+    } else {
+        record_pattern_outcome(word_patterns, funnel, OutcomeEvent::Shown, &ps.typed, &ps.target, now_ms());
+    }
+    log_bubble_debug(now_ms(), &ps.typed, &ps.target, fire_meta);
+    bubbles.taps.shown(now_ms());
+    *pending = Some(ps);
+    t2
 }
 
 /// End a pending bubble that was NOT accepted: remember it (in memory, for the
@@ -4409,6 +4495,11 @@ pub fn spawn<R: Runtime>(
         // keystroke past the word, a caret move, the ~5s timeout, or a newer
         // suggestion — so an accept only ever injects against the live caret.
         let mut pending_suggestion: Option<PendingSuggestion> = None;
+        // Long-word two-drift offer: the worker, its counters, and what the seal knew
+        // when it queued the word (see `LateSeal`). The answer is a `select!` arm below.
+        let (mut two_drift, mut fire_rx) = crate::two_drift_fire::TwoDriftFire::open();
+        let mut late_seal: Option<LateSeal> = None;
+        let mut fire_seq: u64 = 0;
         // Ignored-bubble memory for SELF_MATCHED (in-memory only, text never persisted).
         let mut bubbles =
             BubbleLedger::with_diary(ResolutionDiary::open(typeassist_dir(), now_ms()));
@@ -5439,11 +5530,13 @@ pub fn spawn<R: Runtime>(
                                     bubbles.diary.dump();
                                     bubbles.drift.dump(pending_suggestion.is_some());
                                     bubbles.reach.dump();
+                                    two_drift.dump();
                                     bubbles.taps.dump();
                                     accept_ledger.dump(in_flight.is_some());
                                     dump_classifications(&word_patterns, &motor_map);
                                     funnel.reset(now_ms());
                                     stats.reset_counts();
+                                    two_drift.reset();
                                     rhythm.counts = Default::default();
                                     bubbles.taps.reset_counts();
                                     continue;
@@ -5452,6 +5545,7 @@ pub fn spawn<R: Runtime>(
                                     drain_stats(&mut motor_map, &mut stats, &mut stats_device);
                                     funnel.reset(now_ms());
                                     stats.reset_counts();
+                                    two_drift.reset();
                                     rhythm.counts = Default::default();
                                     bubbles.taps.reset_counts();
                                     continue;
@@ -5820,6 +5914,33 @@ pub fn spawn<R: Runtime>(
                                                                 .as_ref()
                                                                 .is_some_and(|(t, g)| is_apostrophe_fix(t, g));
                                                         let suggestion = if apostrophe_suppressed { None } else { raw };
+                                                        // Long-word two-drift offer: nothing above found a fix, so ask the
+                                                        // worker whether this long non-word has ONE real word two edits
+                                                        // away and none one edit away. The answer comes back a moment
+                                                        // later and is shown only if nothing has happened since this seal
+                                                        // (`LateSeal`); it never blocks this thread. Offer only.
+                                                        late_seal = None;
+                                                        if allow_list.correction_enabled && suggestion.is_none() && drift_hit.is_none() {
+                                                            let seq = fire_seq;
+                                                            fire_seq += 1;
+                                                            if two_drift.submit(seq, &inner) {
+                                                                late_seal = Some(LateSeal {
+                                                                    seq,
+                                                                    typed: inner.clone(),
+                                                                    keys: funnel.keystrokes_received,
+                                                                    last_input: last_text_input_at,
+                                                                    line_len: line_buf.len(),
+                                                                    caret,
+                                                                    word_start: tok.start,
+                                                                    boundary: c,
+                                                                    word_len,
+                                                                    word_end,
+                                                                    lead: q_lead.clone(),
+                                                                    trail: format!("{q_trail}{outer_trail}"),
+                                                                    outer_trail_len: outer_trail.chars().count(),
+                                                                });
+                                                            }
+                                                        }
                                                         // Watch Dog Not Attack Dog (M3 autocorrect
                                                         // coexistence): when a competing corrector is
                                                         // behaviourally sensed AND this is a
@@ -5985,19 +6106,10 @@ pub fn spawn<R: Runtime>(
                                                         // caret (end of line here) and cleared by the next keystroke, a
                                                         // caret move, or the ~5s timeout — so an accept only ever injects
                                                         // while the caret is still at this word's boundary.
-                                                        // Indices are case-independent (positions are
-                                                        // the same whatever the casing) — compare the
-                                                        // lowercased forms so a leading capital doesn't
-                                                        // throw the alignment off.
-                                                        let highlight = highlight_indices(&ps.typed, &ps.target);
-                                                        let _ = app_handle.emit(
-                                                            EVT_CORRECTION_SUGGESTED,
-                                                            CorrectionSuggestedEvent {
-                                                                typed: ps.typed.clone(),
-                                                                target: ps.target.clone(),
-                                                                highlight,
-                                                            },
-                                                        );
+                                                        // The show itself is `show_suggestion`, shared with the
+                                                        // long-word two-drift offer that arrives a moment after the seal.
+                                                        let (typed_shown, target_shown) = (ps.typed.clone(), ps.target.clone());
+                                                        let word_len_shown = ps.word_len;
                                                         // FIRE_TIMING t2 — EVT_CORRECTION_SUGGESTED handed to Tauri.
                                                         // One self-contained line carries the engine-side breakdown:
                                                         //   t0 = keystroke received from L1, t1 = fire decided,
@@ -6005,12 +6117,22 @@ pub fn spawn<R: Runtime>(
                                                         //   press→release hold (emitted on keyUp, so this hold is
                                                         //   part of physical-press → t0). os_ts is the CGEvent clock
                                                         //   (uptime-based, NOT comparable to t0..t2 — context only).
-                                                        let t2 = now_ms();
+                                                        let t2 = show_suggestion(
+                                                            &app_handle,
+                                                            ps,
+                                                            &fire_meta,
+                                                            &mut tally,
+                                                            &mut funnel,
+                                                            &mut ledger,
+                                                            &mut bubbles,
+                                                            &mut word_patterns,
+                                                            &mut pending_suggestion,
+                                                        );
                                                         tracing::info!(target: crate::debug_logging::TYPED, 
                                                             "FIRE_TIMING typed={:?} target={:?} word_len={} t0_recv={} t1_decision={} t2_emit={} d_t0_t2_ms={} dwell_ms={} os_ts={}",
-                                                            ps.typed,
-                                                            ps.target,
-                                                            ps.word_len,
+                                                            typed_shown,
+                                                            target_shown,
+                                                            word_len_shown,
                                                             t_recv,
                                                             t1,
                                                             t2,
@@ -6018,23 +6140,6 @@ pub fn spawn<R: Runtime>(
                                                             dwell_ms,
                                                             timestamp_ms,
                                                         );
-                                                        tally.add_bubble_shown();
-                                                        if ps.span_edit.is_none()
-                                                            && ps.typed != ps.target
-                                                            && ps.typed.eq_ignore_ascii_case(&ps.target)
-                                                        {
-                                                            funnel.case_shown += 1;
-                                                        }
-                                                        // A word it was offered for never counts toward learning it.
-                                                        ledger.set_bubble_offered(&ps.typed, true);
-                                                        if ps.span_edit.is_some() {
-                                                            bubbles.drift.note_offered();
-                                                        } else {
-                                                            record_pattern_outcome(&mut word_patterns, &mut funnel, OutcomeEvent::Shown, &ps.typed, &ps.target, now_ms());
-                                                        }
-                                                        log_bubble_debug(now_ms(), &ps.typed, &ps.target, &fire_meta);
-                                                        bubbles.taps.shown(now_ms());
-                                                        pending_suggestion = Some(ps);
                                                     }
                                                 }
                                             } else {
@@ -6746,6 +6851,8 @@ pub fn spawn<R: Runtime>(
                                     in_flight = None;
                                     accept_ledger = AcceptLedger::default();
                                     funnel = Funnel::new(now_ms());
+                                    two_drift.reset();
+                                    late_seal = None;
                                     bubbles = BubbleLedger::with_diary(ResolutionDiary::open(
                                         typeassist_dir(),
                                         now_ms(),
@@ -6774,6 +6881,87 @@ pub fn spawn<R: Runtime>(
                                         EVT_DATA_DELETED,
                                         serde_json::json!({ "ok": false, "message": e }),
                                     );
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(ans) = fire_rx.recv() => {
+                    // Long-word two-drift offer: the worker answered. Count it, then
+                    // show the bubble only if the seal's picture still holds.
+                    two_drift.note_answered(&ans);
+                    let ls = match late_seal.take() {
+                        Some(l) if l.seq == ans.seq => Some(l),
+                        other => {
+                            late_seal = other;
+                            None
+                        }
+                    };
+                    if let Ok(target) = &ans.result {
+                        let now = LateNow {
+                            keys: funnel.keystrokes_received,
+                            last_input: last_text_input_at,
+                            line_len: line_buf.len(),
+                            caret,
+                            last_word_start: tokenizer.tokens().last().map(|t| t.start),
+                        };
+                        match ls {
+                            None => two_drift.note_stale(),
+                            Some(ls) if ls.typed != ans.typed || !late_seal_holds(&ls, &now) || !allow_list.correction_enabled => {
+                                two_drift.note_stale()
+                            }
+                            Some(_) if pending_suggestion.is_some() => two_drift.note_bubble_up(),
+                            Some(ls) => {
+                                // The same gates every fix passes (see the seal path).
+                                let weld_risk = ls.typed.chars().count() != target.chars().count();
+                                if injection_dead_zone && dead_zone_suppress_enabled() {
+                                    funnel.dead_zone_suppressed += 1;
+                                    two_drift.note_withheld();
+                                } else if web_host == Some(true) && weld_risk && weld_suppress_enabled() {
+                                    funnel.weld_suppressed += 1;
+                                    two_drift.note_withheld();
+                                } else if competitor_sense.is_deferring(now_ms())
+                                    && correction_engine::is_host_redundant(&ls.typed, target, lexicon)
+                                {
+                                    funnel.competitor_deferred += 1;
+                                    two_drift.note_withheld();
+                                } else {
+                                    let g = correction_engine::localize_spelling(target, spelling_variant)
+                                        .unwrap_or_else(|| target.clone());
+                                    let g = match_source_case(&ls.typed, &g);
+                                    let g = correction_engine::recase_target(&g);
+                                    let fire_meta = format!(
+                                        "lane=two_drift typed_len={} micros={} raw_target={}",
+                                        ls.typed.chars().count(),
+                                        ans.micros,
+                                        target
+                                    );
+                                    let ps = PendingSuggestion {
+                                        typed: ls.typed.clone(),
+                                        target: g,
+                                        boundary: ls.boundary,
+                                        word_len: ls.word_len,
+                                        word_end: ls.word_end,
+                                        lead: ls.lead.clone(),
+                                        trail: ls.trail.clone(),
+                                        outer_trail_len: ls.outer_trail_len,
+                                        armed_at_ms: now_ms(),
+                                        span_edit: None,
+                                    };
+                                    tracing::info!(target: crate::debug_logging::TYPED,
+                                        "TWODRIFT_OFFER typed={:?} target={:?} micros={}", ps.typed, ps.target, ans.micros);
+                                    show_suggestion(
+                                        &app_handle,
+                                        ps,
+                                        &fire_meta,
+                                        &mut tally,
+                                        &mut funnel,
+                                        &mut ledger,
+                                        &mut bubbles,
+                                        &mut word_patterns,
+                                        &mut pending_suggestion,
+                                    );
+                                    two_drift.note_offered();
                                 }
                             }
                         }
@@ -7024,6 +7212,7 @@ pub fn spawn<R: Runtime>(
                         bubbles.diary.dump();
                                     bubbles.drift.dump(pending_suggestion.is_some());
                                     bubbles.reach.dump();
+                                    two_drift.dump();
                                     bubbles.taps.dump();
                                     accept_ledger.dump(in_flight.is_some());
                         // Read-only kill-switch observability (no injection).
@@ -8008,6 +8197,96 @@ mod tests {
         assert!(live.contains(".map(insights_seen::load)\n                                        .unwrap_or_default();"), "restore reloads it");
     }
 
+    // ---- Long-word two-drift offer: the late answer and where it joins the engine ----
+
+    fn late_pair() -> (LateSeal, LateNow) {
+        let at = Instant::now();
+        (
+            LateSeal {
+                seq: 7,
+                typed: "aplictaion".into(),
+                keys: 41,
+                last_input: at,
+                line_len: 11,
+                caret: 11,
+                word_start: 0,
+                boundary: ' ',
+                word_len: 10,
+                word_end: 10,
+                lead: String::new(),
+                trail: String::new(),
+                outer_trail_len: 0,
+            },
+            LateNow { keys: 41, last_input: at, line_len: 11, caret: 11, last_word_start: Some(0) },
+        )
+    }
+
+    /// The answer is shown only while nothing at all has happened since the seal.
+    #[test]
+    fn a_late_answer_is_shown_only_if_nothing_happened_since_the_seal() {
+        let (ls, now) = late_pair();
+        assert!(late_seal_holds(&ls, &now), "untouched: shown");
+        let mut n = now;
+        n.keys += 1;
+        assert!(!late_seal_holds(&ls, &n), "a key arrived");
+        let mut n = now;
+        n.last_input = now.last_input + std::time::Duration::from_millis(1);
+        assert!(!late_seal_holds(&ls, &n), "a key arrived (time)");
+        let mut n = now;
+        n.line_len = 0;
+        assert!(!late_seal_holds(&ls, &n), "the line was cleared (click, app switch, focus)");
+        let mut n = now;
+        n.caret = 3;
+        assert!(!late_seal_holds(&ls, &n), "the caret moved");
+        let mut n = now;
+        n.last_word_start = Some(11);
+        assert!(!late_seal_holds(&ls, &n), "a newer word sealed");
+        let mut n = now;
+        n.last_word_start = None;
+        assert!(!late_seal_holds(&ls, &n), "no word left on the line");
+    }
+
+    /// Source lock: the offer joins the existing bubble path, never its own.
+    #[test]
+    fn the_two_drift_offer_uses_the_ordinary_bubble_and_gates_and_never_blocks() {
+        let src = include_str!("engine.rs");
+        let live = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        // The pool walk is the worker's: the engine never calls it.
+        assert!(!live.contains("unique_two_edit_target("), "the pool walk must stay off the engine loop");
+        // One place shows a bubble, called from the seal and from the late answer.
+        assert_eq!(live.matches("EVT_CORRECTION_SUGGESTED,").count(), 1, "one emit of the bubble");
+        assert_eq!(live.matches("show_suggestion(\n").count(), 2, "the seal and the late answer");
+        // The late answer passes the same gates every fix does.
+        let a = live.find("Some(ans) = fire_rx.recv() => {").expect("the answer arm");
+        let b = live[a..].find("_ = watchdog.tick() => {").unwrap() + a;
+        let arm = &live[a..b];
+        for needed in [
+            "late_seal_holds(",
+            "ls.typed != ans.typed",
+            "dead_zone_suppress_enabled()",
+            "weld_suppress_enabled()",
+            "is_host_redundant(",
+            "localize_spelling(",
+            "match_source_case(",
+            "recase_target(",
+            "pending_suggestion.is_some()",
+            "allow_list.correction_enabled",
+        ] {
+            assert!(arm.contains(needed), "the late answer must run {needed}");
+        }
+        // Offer only: it injects nothing and applies nothing.
+        for banned in ["InjectChecked", "OutboundCommand", "inject_checked", "accept"] {
+            assert!(!arm.contains(banned), "the late answer must not {banned}");
+        }
+        // The seal queues it only when nothing else found a fix, after every lane.
+        let submit = live.find("two_drift.submit(seq, &inner)").expect("the submit");
+        let guard = live[..submit].rfind("if allow_list.correction_enabled && suggestion.is_none() && drift_hit.is_none()").expect("the guard");
+        assert!(submit - guard < 400);
+        for lane in ["lane=space_drift_early", "lane=capital_only", "lane=learned", "lane=bold"] {
+            assert!(live.find(lane).unwrap() < submit, "{lane} is tried before the two-drift offer");
+        }
+    }
+
     #[test]
     fn word_totals_and_imports_are_wired_into_the_engine() {
         let src = include_str!("engine.rs");
@@ -8075,7 +8354,7 @@ mod tests {
         assert!(hit_at < raw_at && raw_at < learned_at, "drift must be checked and win BEFORE the lanes");
         // No pattern-store write for the pair on the shown/accepted/undone paths.
         for (guard, store_call) in [
-            ("if ps.span_edit.is_some() {\n                                                            bubbles.drift.note_offered();\n                                                        } else {", "OutcomeEvent::Shown"),
+            ("if ps.span_edit.is_some() {\n        bubbles.drift.note_offered();\n    } else {", "OutcomeEvent::Shown"),
             ("if is_drift {\n                                        bubbles.drift.note_taken();\n                                    } else {", "OutcomeEvent::Accepted"),
             ("if lc.span_edit.is_some() {\n                                        bubbles.drift.note_undone();\n                                    } else {", "OutcomeEvent::Undone"),
         ] {

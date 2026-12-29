@@ -664,8 +664,11 @@ mod tests {
             assert!(arm.contains(&format!("= Verdict::{verdict};")), "{verdict} unset");
         }
         // A suggestion is only ever dropped through the recording paths.
-        assert_eq!(live.matches("pending_suggestion = Some(").count(), 1);
-        assert!(between(live, "bubbles.taps.shown(now_ms());", "pending_suggestion = Some(").len() < 200);
+        // (`show_suggestion` is the one place a bubble is shown and armed: the seal's
+        // suggestion and the long-word two-drift offer both go through it.)
+        assert_eq!(live.matches("*pending = Some(").count(), 1);
+        assert_eq!(live.matches("pending_suggestion = Some(").count(), 0);
+        assert!(between(live, "bubbles.taps.shown(now_ms());", "*pending = Some(").len() < 200);
         assert_eq!(live.matches("pending_suggestion.take()").count(), 1, "an unrecorded drop");
         assert_eq!(live.matches("pending_suggestion = None").count(), 0, "an unrecorded drop");
         for why in ["Caret", "Backspace", "Key", "Pause", "Reset", "Timeout"] {
