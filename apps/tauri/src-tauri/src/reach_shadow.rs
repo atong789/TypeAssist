@@ -356,7 +356,10 @@ impl ReachShadow {
             n_gated: sh.n_gated as u32,
             ungated: sh.top.as_ref().map(RowTop::from_top),
             gated: sh.gated.as_ref().map(RowTop::from_top),
-            live_lane_would_suggest: p.live,
+            // The live lanes: the learned lane, and the long-word two-drift offer (same
+            // rule, worked out from the shadow's own numbers, so no second pool walk).
+            live_lane_would_suggest: p.live
+                || correction_engine::two_drift_would_offer(&p.typed, sh, Lexicon::shared()),
             verdict,
             ungated_hit: hit(&sh.top),
             gated_hit: hit(&sh.gated),

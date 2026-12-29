@@ -96,7 +96,10 @@ echo "control word: bubbles shown $s0 -> $s1, cue-sized windows seen: ${control_
 [ "$s1" -gt "$s0" ] || { echo "the control word raised no bubble: this setup cannot see a bubble, so NOBUBBLE would prove nothing"; status=1; }
 
 # ---- the two-drift word ----------------------------------------------------------
-word="govrnmnet"; fixed="government"
+# `appliciaton` has TWO real words two edits away (application, applicator), so the long-word
+# offer stays quiet and the shadow is still only watching. (A word with ONE target, like
+# `govrnmnet`, now raises the ordinary bubble: that is twodrift-lock's case.)
+word="appliciaton"; fixed="application"
 [ "$sab" = bubble ] && { word="teh"; fixed="the"; }
 drv type:"$word " wait:1.5 cues > "$work/c2.txt" || exit 2
 two_cues="$(grep -o 'CUES [0-9]*' "$work/c2.txt" | awk '{print $2}')"
@@ -114,15 +117,15 @@ res="$(python3 - "$rowfile" <<'PY'
 import json,sys
 try: rows=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 except Exception: rows=[]
-good=[r for r in rows if r.get("two_drift") and r["two_drift"]["pattern"]=="drop+swap"
-      and r["two_drift"]["keys"]=="ene" and r["two_drift"]["positions"]==[3,6]
+good=[r for r in rows if r.get("two_drift") and r["two_drift"]["pattern"]=="drop+extra"
+      and r["two_drift"]["keys"]=="ii" and r["two_drift"]["positions"]==[6,9]
       and r["verdict"]=="corrected" and r.get("ungated_hit") is True and r["v"]==1
       and r["ungated"] and r["ungated"]["two_step"] and r["n_gated"]==0 and r["reach_version"]==1]
 print("1" if len(good)==1 else "0", len(rows))
 PY
 )"
-check ROW "${res%% *}" "exactly one drop+swap row (ene, positions 3 and 6, corrected, reach hit); ${res##* } row(s) in the file"
-if [ -f "$rowfile" ] && grep -qiE "govrnmnet|government|teh\b|\"the\"" "$rowfile"; then check NOWORDS 0 "a word is in the file"
+check ROW "${res%% *}" "exactly one drop+extra row (ii, positions 6 and 9, corrected, reach hit); ${res##* } row(s) in the file"
+if [ -f "$rowfile" ] && grep -qiE "appliciaton|application|teh\b|\"the\"" "$rowfile"; then check NOWORDS 0 "a word is in the file"
 else check NOWORDS "$([ -f "$rowfile" ] && echo 1 || echo 0)" "no typed or corrected word in the file"; fi
 
 # ---- dead writer: the folder cannot be written ----------------------------------

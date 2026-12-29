@@ -42,6 +42,7 @@ pub mod stats_ledger;
 pub mod spelling_variant;
 pub mod tokenizer;
 pub mod trigram;
+pub mod unique_reach;
 pub mod word_freq;
 pub mod word_pattern;
 pub use anchor::{AnchorState, AnchorTracker, AnchorsSnapshot, SpanAnchor, VoidReason};
@@ -108,6 +109,10 @@ pub use slip_class::{
 };
 pub use tokenizer::{Token, TokenKind, Tokenizer, TOKENIZER_VERSION};
 pub use trigram::{target_is_recordable, TrigramModel};
+pub use unique_reach::{
+    precheck as two_drift_precheck, unique_two_edit_target, would_offer as two_drift_would_offer,
+    FireReject, MAX_FIRE_LEN, MIN_FIRE_LEN,
+};
 pub use word_freq::{WordFreq, WORD_FREQ_VERSION};
 pub use word_pattern::{
     is_blocked_word,
