@@ -24,6 +24,7 @@ mod privacy_lock;
 mod reach_store;
 mod reach_shadow;
 mod two_drift_fire;
+mod pair_ledger;
 mod your_words_lock;
 mod consent_lock;
 mod progress_glance;

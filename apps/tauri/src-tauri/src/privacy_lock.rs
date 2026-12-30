@@ -41,6 +41,7 @@ const EVERY_FILE: &[&str] = &[
     "progress_snapshots.json",
     "space_drift.json",
     "reach_events.jsonl",
+    "pair_drift_days.json",
     "allow_list.json",
     "guess_accuracy.json",
     "resolution_diary.jsonl",
