@@ -55,6 +55,14 @@ pub const GROUPS: &[Group] = &[
         files: &[Name("reach_events.jsonl")],
     },
     Group {
+        title: "How often a space lands one slot off",
+        what: "Daily counts of how many pairs of words looked like one space in the wrong place, and what happened to the fixes offered. Numbers only. No words.",
+        kept: "120 days.",
+        holds_words: false,
+        test_builds_only: false,
+        files: &[Name("pair_drift_days.json")],
+    },
+    Group {
         title: "How you accept suggestions",
         what: "How long you held Shift near a suggestion and what happened, as daily totals. No words or keys.",
         kept: "90 days.",

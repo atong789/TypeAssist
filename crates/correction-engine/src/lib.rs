@@ -32,6 +32,7 @@ pub mod log;
 pub mod motor_ledger;
 pub mod motor_map;
 pub mod motor_signal;
+pub mod pair_drift;
 pub mod persist;
 pub mod proper_forms;
 pub mod resolver;
@@ -96,6 +97,9 @@ pub use resolver::{
 pub use score::{
     confidence_for, score_candidates, Confidence, ConfidenceReport, EditType, ScoredCandidate,
     CONFIDENCE_HIGH_FLOOR, CONFIDENCE_LOW_FLOOR, CONFIDENCE_MEDIUM_FLOOR, SCORE_VERSION,
+};
+pub use pair_drift::{
+    detect_pair as detect_pair_drift, PairDrift, PairReject, PairVerdict, Slide as PairSlide,
 };
 pub use space_drift::{
     detect_early as detect_early_space_drift, load_stats as load_space_drift_stats,

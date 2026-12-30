@@ -700,8 +700,22 @@ impl SpanEdit {
     /// Build the edit for a detected Early drift. `right_len` is the right token's
     /// char length (`tok.end - tok.start`); `boundary` is the char that sealed it.
     fn early_drift(d: &correction_engine::EarlyDrift, right_len: usize, boundary: char) -> Self {
-        let replacement = format!("{} {}{}", d.moved, d.right_fixed, boundary);
-        let original = format!(" {}{}", d.right, boundary);
+        Self::moved_across(d.moved, &d.right_fixed, &d.right, right_len, boundary)
+    }
+
+    /// The same edit for the obvious pair's Early slide (`tha nthat` → `than that`):
+    /// the delete starts at the space, so the first word's own letters are never
+    /// touched. (The Late slide has no edit: it would have to delete the first word's
+    /// last letter, which the helper's length check cannot verify — see
+    /// `pair_drift_offer_is_early_only`.)
+    fn early_pair(d: &correction_engine::PairDrift, right_len: usize, boundary: char) -> Self {
+        debug_assert_eq!(d.slide, correction_engine::PairSlide::Early);
+        Self::moved_across(d.moved, &d.right_fixed, &d.right, right_len, boundary)
+    }
+
+    fn moved_across(moved: char, right_fixed: &str, right: &str, right_len: usize, boundary: char) -> Self {
+        let replacement = format!("{} {}{}", moved, right_fixed, boundary);
+        let original = format!(" {}{}", right, boundary);
         Self {
             // the space + the right fragment + the boundary
             delete_count: (1 + right_len + 1) as u32,
@@ -748,8 +762,11 @@ struct PendingSuggestion {
     /// `immediate` check (`after_len == outer_trail_len + 1`) and the extra delete.
     outer_trail_len: usize,
     armed_at_ms: u64,
-    /// `Some` for an Early space-drift re-split (span edit); `None` = one word.
+    /// `Some` for a re-split of two words (a span edit); `None` = one word.
     span_edit: Option<SpanEdit>,
+    /// This re-split came from the obvious-pair check, not the early-drift check: its
+    /// outcomes go to the pair ledger, never the early-drift one.
+    pair: bool,
 }
 
 /// What the seal knew when it queued a long-word two-drift job. The worker's answer is
@@ -855,6 +872,8 @@ struct BubbleLedger {
     last_matched_diary_id: Option<String>,
     /// Early space-drift record + reconcile counters (Build 3a).
     drift: DriftLedger,
+    /// The obvious-pair lane's counters and daily record (separate books from `drift`).
+    pair: crate::pair_ledger::PairLedger,
     /// What happened to each Shift press near a suggestion.
     taps: TapLedger,
     /// Shadow reach (observe only): the worker, the pending map and the numbers-only
@@ -915,9 +934,12 @@ impl BubbleLedger {
         typed: &str,
         target: &str,
         is_drift: bool,
+        is_pair: bool,
         now: u64,
     ) {
-        if is_drift {
+        if is_pair {
+            self.pair.note_ignored(now);
+        } else if is_drift {
             self.drift.note_ignored();
         }
         self.end_unaccepted(start, typed, target, now);
@@ -1020,6 +1042,64 @@ fn drift_pending(
         outer_trail_len: 0,
         armed_at_ms: now,
         span_edit: Some(edit),
+        pair: false,
+    }
+}
+
+/// What becomes of a confident obvious-pair re-split: an offer, or a counted reason
+/// it is not shown. Pulled out of the engine loop so the live path and the tests run
+/// the SAME code. **Early slide only** - the Late slide would delete the first word's
+/// last letter, which the helper's caret-length check (it measures the second word
+/// only) cannot verify: a host that rewrote the first word would lose the wrong letter.
+/// Late re-splits are counted `late_unverified` until the helper can check the first
+/// word too. Native-only, like early drift (`web_host`: `Some(false)`).
+fn pair_offer(
+    d: &correction_engine::PairDrift,
+    ledger: &mut crate::pair_ledger::PairLedger,
+    gate_on: bool,
+    web_host: Option<bool>,
+    right_len: usize,
+    boundary: char,
+    now: u64,
+) -> Option<(correction_engine::PairDrift, SpanEdit)> {
+    use crate::pair_ledger::{WITHHELD_LATE, WITHHELD_SURFACE, WITHHELD_WEB};
+    if d.slide == correction_engine::PairSlide::Late {
+        ledger.note_withheld(WITHHELD_LATE, now);
+        return None;
+    }
+    if web_host != Some(false) {
+        ledger.note_withheld(if web_host.is_some() { WITHHELD_WEB } else { WITHHELD_SURFACE }, now);
+        return None;
+    }
+    if !gate_on {
+        ledger.note_gate_off(now);
+        return None;
+    }
+    Some((d.clone(), SpanEdit::early_pair(d, right_len, boundary)))
+}
+
+/// The pending suggestion for an obvious-pair re-split (Early slide). Same geometry as
+/// [`drift_pending`]; `pair` routes its outcomes to the pair ledger.
+fn pair_pending(
+    d: &correction_engine::PairDrift,
+    edit: SpanEdit,
+    boundary: char,
+    word_len: usize,
+    word_end: usize,
+    now: u64,
+) -> PendingSuggestion {
+    PendingSuggestion {
+        typed: d.typed_span(),
+        target: d.target_span(),
+        boundary,
+        word_len,
+        word_end,
+        lead: String::new(),
+        trail: String::new(),
+        outer_trail_len: 0,
+        armed_at_ms: now,
+        span_edit: Some(edit),
+        pair: true,
     }
 }
 
@@ -1067,7 +1147,9 @@ fn show_suggestion<R: Runtime>(
     }
     // A word it was offered for never counts toward learning it.
     ledger.set_bubble_offered(&ps.typed, true);
-    if ps.span_edit.is_some() {
+    if ps.pair {
+        bubbles.pair.note_offered(now_ms());
+    } else if ps.span_edit.is_some() {
         bubbles.drift.note_offered();
     } else {
         record_pattern_outcome(word_patterns, funnel, OutcomeEvent::Shown, &ps.typed, &ps.target, now_ms());
@@ -1093,7 +1175,8 @@ fn end_pending_bubble<R: Runtime>(
                 ps.word_end.saturating_sub(ps.word_len),
                 &bubble_key(&ps.typed),
                 &bubble_key(&ps.target),
-                ps.span_edit.is_some(),
+                ps.span_edit.is_some() && !ps.pair,
+                ps.pair,
                 now_ms(),
             );
             let _ = app.emit(EVT_CORRECTION_DISMISSED, ());
@@ -1191,8 +1274,10 @@ struct LastCorrection {
     /// Chars from the word's end to the caret at accept (logged on undo).
     after_len: usize,
     fired_at_ms: u64,
-    /// The span edit's undo pair, when the accepted fix was an Early drift.
+    /// The span edit's undo pair, when the accepted fix was a re-split.
     span_edit: Option<SpanEdit>,
+    /// From the obvious-pair check (see [`PendingSuggestion::pair`]).
+    pair: bool,
 }
 
 /// An injection the sidecar has been asked for and not yet answered. Nothing is
@@ -4505,6 +4590,7 @@ pub fn spawn<R: Runtime>(
             BubbleLedger::with_diary(ResolutionDiary::open(typeassist_dir(), now_ms()));
         // Early space-drift (Build 3a): the per-user record + reconcile counters.
         bubbles.drift = DriftLedger::open(typeassist_dir());
+        bubbles.pair = crate::pair_ledger::PairLedger::open(typeassist_dir());
         // Shadow reach: observe only. The worker gets the patterns and per-key
         // counts before the first word is polled.
         bubbles.reach = crate::reach_shadow::ReachShadow::open(typeassist_dir());
@@ -4515,6 +4601,7 @@ pub fn spawn<R: Runtime>(
             bubbles.taps.prune(&oldest_tap_day(now_ms()));
         }
         let mut last_taps_save_ms: u64 = 0;
+        let mut last_pair_save_ms: u64 = 0;
         // UK English (v0.3.0): the spelling variant a suggestion should use for a
         // variant word, set from the OS locale by L5 via
         // `EngineControl::SetSpellingVariant`. Defaults to American until L5
@@ -5054,7 +5141,8 @@ pub fn spawn<R: Runtime>(
                                 InjectRequest::Accept(ps) => {
                                     let typed_key = bubble_key(&ps.typed);
                                     let target_key = bubble_key(&ps.target);
-                                    let is_drift = ps.span_edit.is_some();
+                                    let is_drift = ps.span_edit.is_some() && !ps.pair;
+                                    let is_pair = ps.pair;
                                     if !injected {
                                         bubbles.taps.injection_failed(&local_date(now_ms()));
                                         // Never claim a fix that didn't land — and never let the
@@ -5072,6 +5160,7 @@ pub fn spawn<R: Runtime>(
                                             &typed_key,
                                             &target_key,
                                             is_drift,
+                                            is_pair,
                                             now_ms(),
                                         );
                                         continue;
@@ -5083,7 +5172,9 @@ pub fn spawn<R: Runtime>(
                                     );
                                     funnel.corrections_applied += 1;
                                     tally.add_accepted();
-                                    if is_drift {
+                                    if is_pair {
+                                        bubbles.pair.note_taken(now_ms());
+                                    } else if is_drift {
                                         bubbles.drift.note_taken();
                                     } else {
                                         record_pattern_outcome(&mut word_patterns, &mut funnel, OutcomeEvent::Accepted, &typed_key, &target_key, now_ms());
@@ -5113,6 +5204,7 @@ pub fn spawn<R: Runtime>(
                                         trail: ps.trail,
                                         fired_at_ms: now_ms(),
                                         span_edit: ps.span_edit,
+                                        pair: ps.pair,
                                     });
                                     }
                                 }
@@ -5123,7 +5215,9 @@ pub fn spawn<R: Runtime>(
                                     }
                                     funnel.corrections_undone += 1;
                                     bubbles.taps.undone(&local_date(now_ms()));
-                                    if lc.span_edit.is_some() {
+                                    if lc.pair {
+                                        bubbles.pair.note_undone(now_ms());
+                                    } else if lc.span_edit.is_some() {
                                         bubbles.drift.note_undone();
                                     } else {
                                         record_pattern_outcome(&mut word_patterns, &mut funnel, OutcomeEvent::Undone, &lc.typed, &lc.target, now_ms());
@@ -5217,7 +5311,8 @@ pub fn spawn<R: Runtime>(
                                 // go to the drift ledger + diary, NEVER to the one-word
                                 // pattern store (a pair key would pollute the Impact
                                 // ledger).
-                                let is_drift = ps.span_edit.is_some();
+                                let is_drift = ps.span_edit.is_some() && !ps.pair;
+                                let is_pair = ps.pair;
                                 let mut accepted_ok = false;
                                 // `after_len` = chars from the word's end to the
                                 // caret now (the boundary + anything typed since).
@@ -5353,6 +5448,7 @@ pub fn spawn<R: Runtime>(
                                         &ended_slot.1,
                                         &ended_slot.2,
                                         is_drift,
+                                        is_pair,
                                         now_ms(),
                                     );
                                 }
@@ -5531,12 +5627,14 @@ pub fn spawn<R: Runtime>(
                                     bubbles.drift.dump(pending_suggestion.is_some());
                                     bubbles.reach.dump();
                                     two_drift.dump();
+                                    bubbles.pair.dump(pending_suggestion.as_ref().is_some_and(|p| p.pair));
                                     bubbles.taps.dump();
                                     accept_ledger.dump(in_flight.is_some());
                                     dump_classifications(&word_patterns, &motor_map);
                                     funnel.reset(now_ms());
                                     stats.reset_counts();
                                     two_drift.reset();
+                                    bubbles.pair.reset_session();
                                     rhythm.counts = Default::default();
                                     bubbles.taps.reset_counts();
                                     continue;
@@ -5546,6 +5644,7 @@ pub fn spawn<R: Runtime>(
                                     funnel.reset(now_ms());
                                     stats.reset_counts();
                                     two_drift.reset();
+                                    bubbles.pair.reset_session();
                                     rhythm.counts = Default::default();
                                     bubbles.taps.reset_counts();
                                     continue;
@@ -5829,6 +5928,33 @@ pub fn spawn<R: Runtime>(
                                                             c,
                                                             web_host,
                                                         );
+                                                        // Obvious pair (`tha nthat` → `than that`): a SEPARATE path from the early-drift
+                                                        // check above — its own counters, never its ledger. A few dictionary lookups (about
+                                                        // a microsecond), so it runs inline at this seal, and is counted whether or not the
+                                                        // Corrections switch is on. Only when early drift did not fire.
+                                                        let pair_verdict = if drift_hit.is_none() {
+                                                            let toks = tokenizer.tokens();
+                                                            let left = (toks.len() >= 2 && toks.last().is_some_and(|t| t.start == tok.start))
+                                                                .then(|| &toks[toks.len() - 2]);
+                                                            let v = correction_engine::detect_pair_drift(left, &tok, lexicon);
+                                                            bubbles.pair.note_verdict(&v, now_ms());
+                                                            Some(v)
+                                                        } else {
+                                                            None
+                                                        };
+                                                        let pair_holds = pair_verdict.as_ref().is_some_and(|v| v.holds_single_word_lanes());
+                                                        let pair_hit: Option<(correction_engine::PairDrift, SpanEdit)> = match &pair_verdict {
+                                                            Some(correction_engine::PairVerdict::Confident(d)) => pair_offer(
+                                                                d,
+                                                                &mut bubbles.pair,
+                                                                allow_list.correction_enabled,
+                                                                web_host,
+                                                                tok.end - tok.start,
+                                                                c,
+                                                                now_ms(),
+                                                            ),
+                                                            _ => None,
+                                                        };
                                                         // Lever 2 — LEARNED lane first. `shadow_suggestion` is a
                                                         // cheap lookup over the user's own confirmed `typed → target`
                                                         // patterns; only when it has nothing do we run the dictionary
@@ -5866,6 +5992,15 @@ pub fn spawn<R: Runtime>(
                                                                 competing.as_deref().unwrap_or("-")
                                                             );
                                                             Some((d.typed_span(), d.target_span()))
+                                                        } else if let Some((d, _)) = &pair_hit {
+                                                            fire_meta = format!("lane=pair_drift slide=early moved={}", d.moved);
+                                                            Some((d.typed_span(), d.target_span()))
+                                                        } else if pair_holds {
+                                                            // A valid re-split exists (offered, withheld or ambiguous): the single-word
+                                                            // lanes keep their hands off this word. The pair is re-split together or not
+                                                            // at all (`nthat → that` alone would leave `tha that`).
+                                                            fire_meta = "lane=pair_drift_hold".to_string();
+                                                            None
                                                         } else if let Some(cap) =
                                                             capital_only_lane(&inner, lexicon, &mut funnel)
                                                         {
@@ -5920,7 +6055,7 @@ pub fn spawn<R: Runtime>(
                                                         // later and is shown only if nothing has happened since this seal
                                                         // (`LateSeal`); it never blocks this thread. Offer only.
                                                         late_seal = None;
-                                                        if allow_list.correction_enabled && suggestion.is_none() && drift_hit.is_none() {
+                                                        if allow_list.correction_enabled && suggestion.is_none() && drift_hit.is_none() && !pair_holds {
                                                             let seq = fire_seq;
                                                             fire_seq += 1;
                                                             if two_drift.submit(seq, &inner) {
@@ -5955,6 +6090,7 @@ pub fn spawn<R: Runtime>(
                                                         // autocorrect doesn't slide spaces — so the stand-down
                                                         // never applies to it.)
                                                         let competitor_deferred = drift_hit.is_none()
+                                                            && pair_hit.is_none()
                                                             && competitor_sense
                                                             .is_deferring(now_ms())
                                                             && suggestion.as_ref().is_some_and(|(t, g)| {
@@ -6019,6 +6155,9 @@ pub fn spawn<R: Runtime>(
                                                                 // A deliberate, counted drop (Principle #7);
                                                                 // `fire` stays None.
                                                                 funnel.dead_zone_suppressed += 1;
+                                                                if pair_hit.is_some() {
+                                                                    bubbles.pair.note_withheld(crate::pair_ledger::WITHHELD_DEAD_ZONE, now_ms());
+                                                                }
                                                             } else if weld_suppress {
                                                                 // TF-08b: a length-changing correction in a
                                                                 // web host would weld (the host shrinks the
@@ -6049,6 +6188,8 @@ pub fn spawn<R: Runtime>(
                                                                     // every dismissal rule are the ones the one-word
                                                                     // suggestion uses.
                                                                     Some(drift_pending(&d, edit, c, word_len, word_end, now_ms()))
+                                                                } else if let Some((d, edit)) = pair_hit.clone() {
+                                                                    Some(pair_pending(&d, edit, c, word_len, word_end, now_ms()))
                                                                 } else { suggestion.map(|(t, g)| {
                                                                     // UK English (v0.3.0): rewrite the
                                                                     // suggested spelling to the system
@@ -6081,6 +6222,7 @@ pub fn spawn<R: Runtime>(
                                                                             .count(),
                                                                         armed_at_ms: now_ms(),
                                                                         span_edit: None,
+                                                                        pair: false,
                                                                     }
                                                                 }) };
                                                             }
@@ -6373,6 +6515,7 @@ pub fn spawn<R: Runtime>(
                             if let Some(path) = taps_path.as_deref() {
                                 bubbles.taps.save(path);
                             }
+                            bubbles.pair.save();
                             drain_stats(&mut motor_map, &mut stats, &mut stats_device);
                             note_totals(&tally, &mut stats, &mut stats_device);
                             if let Some(path) = stats_path.as_deref() {
@@ -6858,6 +7001,7 @@ pub fn spawn<R: Runtime>(
                                         now_ms(),
                                     ));
                                     bubbles.drift = DriftLedger::open(typeassist_dir());
+                                    bubbles.pair = crate::pair_ledger::PairLedger::open(typeassist_dir());
                                     bubbles.reach = crate::reach_shadow::ReachShadow::open(typeassist_dir());
                                     bubbles.reach.refresh(&word_patterns, &stats, now_ms());
                                     awaiting_onboarding = true;
@@ -6947,6 +7091,7 @@ pub fn spawn<R: Runtime>(
                                         outer_trail_len: ls.outer_trail_len,
                                         armed_at_ms: now_ms(),
                                         span_edit: None,
+                                        pair: false,
                                     };
                                     tracing::info!(target: crate::debug_logging::TYPED,
                                         "TWODRIFT_OFFER typed={:?} target={:?} micros={}", ps.typed, ps.target, ans.micros);
@@ -7039,7 +7184,8 @@ pub fn spawn<R: Runtime>(
                                 ps.word_end.saturating_sub(ps.word_len),
                                 &bubble_key(&ps.typed),
                                 &bubble_key(&ps.target),
-                                ps.span_edit.is_some(),
+                                ps.span_edit.is_some() && !ps.pair,
+                                ps.pair,
                                 now_ms(),
                             );
                         }
@@ -7151,6 +7297,9 @@ pub fn spawn<R: Runtime>(
                             last_taps_save_ms = now_ms();
                         }
                     }
+                    if now_ms().saturating_sub(last_pair_save_ms) >= LEARNING_FLUSH_INTERVAL_MS && bubbles.pair.save() {
+                        last_pair_save_ms = now_ms();
+                    }
 
                     // Typing rhythm: the same cadence, its own file.
                     if let Some(path) = rhythm_path.as_deref() {
@@ -7213,6 +7362,7 @@ pub fn spawn<R: Runtime>(
                                     bubbles.drift.dump(pending_suggestion.is_some());
                                     bubbles.reach.dump();
                                     two_drift.dump();
+                                    bubbles.pair.dump(pending_suggestion.as_ref().is_some_and(|p| p.pair));
                                     bubbles.taps.dump();
                                     accept_ledger.dump(in_flight.is_some());
                         // Read-only kill-switch observability (no injection).
@@ -7469,6 +7619,7 @@ pub fn spawn<R: Runtime>(
         if let Some(path) = taps_path.as_deref() {
             bubbles.taps.save(path);
         }
+        bubbles.pair.save();
         drain_stats(&mut motor_map, &mut stats, &mut stats_device);
         note_totals(&tally, &mut stats, &mut stats_device);
         if let Some(path) = stats_path.as_deref() {
@@ -7794,6 +7945,7 @@ mod tests {
             outer_trail_len: outer_trail.chars().count(),
             armed_at_ms: 0,
             span_edit: None,
+            pair: false,
         }
     }
 
@@ -7807,6 +7959,7 @@ mod tests {
             after_len: ps.outer_trail_len + 1,
             fired_at_ms: 0,
             span_edit: ps.span_edit.clone(),
+            pair: ps.pair,
         }
     }
 
@@ -7991,7 +8144,7 @@ mod tests {
         let mut b = BubbleLedger::with_diary(ResolutionDiary::open(Some(dir.clone()), 1_000));
         b.drift = DriftLedger::open(Some(dir.clone()));
         b.drift.note_offered();
-        b.end_unaccepted_bubble(3, &bubble_key("no tthink"), &bubble_key("not think"), true, 2_000);
+        b.end_unaccepted_bubble(3, &bubble_key("no tthink"), &bubble_key("not think"), true, false, 2_000);
         // (1) the reconcile closes, (2) the per-user record moved, (3) the diary row.
         assert!(b.drift.mismatch(false).is_none(), "an ended offer must close the reconcile");
         assert_eq!(b.drift.stats().ignored, 1, "the record must see the ignore");
@@ -8002,7 +8155,7 @@ mod tests {
         assert_eq!((rows[0].typed.as_str(), rows[0].outcome), ("no tthink", DiaryOutcome::Ignored));
         // A one-word bubble leaves the drift ledger alone.
         let mut b2 = BubbleLedger::default();
-        b2.end_unaccepted_bubble(3, "teh", "the", false, 2_000);
+        b2.end_unaccepted_bubble(3, "teh", "the", false, false, 2_000);
         assert_eq!(b2.drift.stats().ignored, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8195,6 +8348,127 @@ mod tests {
         assert_eq!(live.matches("insights_seen::save(&mut seen, path)").count(), 5);
         assert!(live.contains("seen = SeenFile::default();"), "Delete everything forgets it");
         assert!(live.contains(".map(insights_seen::load)\n                                        .unwrap_or_default();"), "restore reloads it");
+    }
+
+    // ---- Obvious pair (`tha nthat` -> `than that`): the offer, its edit and its books ----
+
+    fn pair_seal(line: &str) -> (correction_engine::PairDrift, usize, char) {
+        let (t, tok, boundary) = drift_seal(line);
+        let toks = t.tokens();
+        let left = (toks.len() >= 2).then(|| &toks[toks.len() - 2]);
+        match correction_engine::detect_pair_drift(left, &tok, Lexicon::shared()) {
+            correction_engine::PairVerdict::Confident(d) => (d, tok.end - tok.start, boundary),
+            v => panic!("{line:?}: {v:?}"),
+        }
+    }
+
+    /// The pair offer is for the Early slide on a native surface with Corrections on;
+    /// every other case is counted by name and the books balance.
+    #[test]
+    fn a_confident_pair_is_offered_or_withheld_for_a_counted_reason() {
+        use crate::pair_ledger::PairLedger;
+        let now = 1_800_000_000_000;
+        let (early, rl, b) = pair_seal("tha nthat ");
+        let (late, rll, bl) = pair_seal("thent here ");
+        let mut l = PairLedger::default();
+        let v = |d: &correction_engine::PairDrift| correction_engine::PairVerdict::Confident(d.clone());
+        // 1. offered
+        l.note_verdict(&v(&early), now);
+        assert!(pair_offer(&early, &mut l, true, Some(false), rl, b, now).is_some());
+        l.note_offered(now);
+        l.note_ignored(now);
+        // 2. Corrections off: counted, not shown
+        l.note_verdict(&v(&early), now);
+        assert!(pair_offer(&early, &mut l, false, Some(false), rl, b, now).is_none());
+        // 3. a web host and an unknown surface: withheld, each by its own label
+        l.note_verdict(&v(&early), now);
+        assert!(pair_offer(&early, &mut l, true, Some(true), rl, b, now).is_none());
+        l.note_verdict(&v(&early), now);
+        assert!(pair_offer(&early, &mut l, true, None, rl, b, now).is_none());
+        // 4. the Late slide is never offered (see `pair_offer`), even native with the switch on
+        l.note_verdict(&v(&late), now);
+        assert!(pair_offer(&late, &mut l, true, Some(false), rll, bl, now).is_none());
+        let c = l.session();
+        assert_eq!((c.offered, c.gate_off, c.confident, c.confident_late), (1, 1, 5, 1));
+        assert_eq!(c.withheld.get("web_host"), Some(&1));
+        assert_eq!(c.withheld.get("surface_unknown"), Some(&1));
+        assert_eq!(c.withheld.get("late_unverified"), Some(&1));
+        assert_eq!(c.mismatch(false), None, "{c:?}");
+    }
+
+    /// Accept puts `than that ` where `tha nthat ` was; Esc puts it back. The edit
+    /// starts at the space, so the first word's own letters are never touched, and it
+    /// is the early-drift edit exactly (the helper's length check is unchanged).
+    #[test]
+    fn the_pair_edit_re_splits_and_reverts_and_is_the_early_drift_edit() {
+        let (d, rl, b) = pair_seal("tha nthat ");
+        let edit = SpanEdit::early_pair(&d, rl, b);
+        assert_eq!((edit.delete_count, edit.replacement.as_str()), (7, "n that "));
+        let after = apply_inject("tha nthat ", edit.delete_count, &edit.replacement);
+        assert_eq!(after, "than that ");
+        assert_eq!(apply_inject(&after, edit.undo_delete, &edit.undo_replacement), "tha nthat ");
+        // len_change the accept check uses: the second word loses one letter
+        let len_change = edit.replacement.chars().count() as isize - edit.delete_count as isize - 1;
+        assert_eq!(len_change, d.right_fixed.chars().count() as isize - d.right.chars().count() as isize);
+        // the very edit early drift builds for the same shape
+        let early = correction_engine::EarlyDrift {
+            left: d.left.clone(),
+            right: d.right.clone(),
+            moved: d.moved,
+            left_fixed: d.left_fixed.clone(),
+            right_fixed: d.right_fixed.clone(),
+            left_fixed_freq: 0,
+            left_freq: 0,
+            right_fixed_freq: 0,
+        };
+        assert_eq!(SpanEdit::early_drift(&early, rl, b), edit);
+        // its pending suggestion carries the pair mark, and only this constructor does
+        let ps = pair_pending(&d, edit, b, rl, 9, 0);
+        assert!(ps.pair && ps.span_edit.is_some());
+        assert_eq!((ps.typed.as_str(), ps.target.as_str()), ("tha nthat", "than that"));
+    }
+
+    /// Source lock: the pair lane is its own path and its own books.
+    #[test]
+    fn the_pair_lane_is_a_separate_path_with_its_own_books() {
+        let src = include_str!("engine.rs");
+        let live = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        let early = live.find("let drift_hit = early_drift_hit(").unwrap();
+        let verdict = live.find("let pair_verdict = if drift_hit.is_none() {").expect("pair verdict");
+        let lever2 = live.find("// Lever 2 \u{2014} LEARNED lane first.").unwrap();
+        assert!(early < verdict && verdict < lever2, "after early drift, before every lane");
+        // its own books: nothing between the verdict and the lanes touches the early ledger
+        let path = &live[verdict..lever2];
+        for banned in ["bubbles.drift", "early_drift_hit(", "DriftLedger"] {
+            assert!(!path.contains(banned), "the pair path must not touch {banned}");
+        }
+        assert!(path.contains("bubbles.pair.note_verdict("));
+        // the raw chain: early drift, then the pair (or its hold), then every single-word lane
+        let a = live.find("} else if let Some((d, _)) = &pair_hit {").expect("pair arm");
+        let h = live.find("} else if pair_holds {").expect("hold arm");
+        let cap = live.find("capital_only_lane(&inner, lexicon, &mut funnel)").unwrap();
+        let learned = live.find("shadow_suggestion(&inner, &word_patterns, lexicon, &motor_map)").unwrap();
+        assert!(early < a && a < h && h < cap && cap < learned, "lane order");
+        // a re-split is never host-redundant, and a held word is not offered the worker's two-edit fix
+        assert!(live.contains("let competitor_deferred = drift_hit.is_none()\n"));
+        assert!(live.contains("&& pair_hit.is_none()"));
+        assert!(live.contains("suggestion.is_none() && drift_hit.is_none() && !pair_holds"));
+        // outcomes: offered / taken / ignored / undone go to the pair books for a pair
+        for call in [
+            "bubbles.pair.note_offered(now_ms());",
+            "bubbles.pair.note_taken(now_ms());",
+            "bubbles.pair.note_undone(now_ms());",
+            "self.pair.note_ignored(now);",
+        ] {
+            assert!(live.contains(call), "unrouted: {call}");
+        }
+        // a pair never feeds the one-word pattern store (a pair key would pollute Impact)
+        assert!(live.contains("if ps.pair {\n        bubbles.pair.note_offered(now_ms());\n    } else if ps.span_edit.is_some() {"));
+        assert!(live.contains("if is_pair {\n                                        bubbles.pair.note_taken(now_ms());\n                                    } else if is_drift {"));
+        // `pair: true` is set in exactly one place
+        assert_eq!(live.matches("pair: true,").count(), 1);
+        // counts persist and reconcile with the funnel's cadence
+        assert!(live.matches("bubbles.pair.dump(").count() == 2 && live.matches("bubbles.pair.save()").count() >= 3);
     }
 
     // ---- Long-word two-drift offer: the late answer and where it joins the engine ----
