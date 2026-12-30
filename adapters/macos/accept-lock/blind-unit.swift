@@ -88,9 +88,18 @@ do {
     let d = g.checkAccept(delete: 8, expected: 8, alternate: 7, spanEdit: true)
     check(d == .unverified(delete: 8, reason: "caret_blind"), "proven blind surface, re-split -> placed by count (\(desc(d)))")
 }
+// 9b. Slack is proven too (probe 2026-12-30, 13 of 13 exact on the real box).
+do {
+    let g = make({ nil }, bundle: "com.tinyspeck.slackmacgap")
+    typeWordAndSpace(g)
+    let d = g.checkAccept(delete: 8, expected: 8, alternate: 7, spanEdit: true)
+    check(d == .unverified(delete: 8, reason: "caret_blind"), "Slack (proven), re-split -> placed by count (\(desc(d)))")
+    check(g.resplitWithheld() == false, "Slack (proven) -> offers not withheld")
+    check(AcceptGuard.provenBlindSurfaces == ["com.anthropic.claudefordesktop", "com.tinyspeck.slackmacgap"], "the proven list is exactly Claude and Slack")
+}
 // 10. ...and ANY OTHER blind surface still refuses it (the over-broad gate that shipped the bug).
 do {
-    for other in ["com.tinyspeck.slackmacgap", "com.microsoft.VSCode", "com.google.Chrome", "com.anthropic.claudefordesktop.other"] {
+    for other in ["com.microsoft.VSCode", "com.hnc.Discord", "com.google.Chrome", "com.tinyspeck.slackmacgap.other", "com.anthropic.claudefordesktop.other"] {
         let g = make({ nil }, bundle: other)
         typeWordAndSpace(g)
         let d = g.checkAccept(delete: 8, expected: 8, alternate: 7, spanEdit: true)
@@ -107,7 +116,7 @@ do {
 // 12. The OFFER signal: withheld only on positive evidence of a blind, unproven surface.
 do {
     var seen: [Bool] = []
-    let blind = make({ nil }, bundle: "com.tinyspeck.slackmacgap")
+    let blind = make({ nil }, bundle: "com.microsoft.VSCode")
     blind.onEvidence = { seen.append(blind.resplitWithheld()) }
     check(blind.resplitWithheld() == false, "no evidence yet -> not withheld")
     typeWordAndSpace(blind)

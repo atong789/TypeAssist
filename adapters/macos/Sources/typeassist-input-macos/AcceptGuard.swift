@@ -50,10 +50,16 @@ final class AcceptGuard {
     /// box back, with leading text so an over-delete shows) came out exact on it. The
     /// Claude app was measured 2026-12-30: delete 7 for `xyz tha tthat ` gave
     /// `xyz that that `, and each Backspace fewer left exactly one more character.
+    /// Slack was measured the same day with the same probe (caret-blind, 13 of 13 exact,
+    /// both phrases `tha tthat` and `wes tpoint`, deliberately short deletes leaving
+    /// exactly the expected extra characters).
     /// Every other blind surface (untested Electron apps, every web surface) stays
     /// refused here AND withheld at the offer (`resplitWithheld`). The bundle id is
     /// used for this one decision and never stored or sent.
-    static let provenBlindSurfaces: Set<String> = ["com.anthropic.claudefordesktop"]
+    static let provenBlindSurfaces: Set<String> = [
+        "com.anthropic.claudefordesktop",   // the Claude app
+        "com.tinyspeck.slackmacgap",        // Slack
+    ]
     /// Baseline reads in a row that returned nothing before a surface counts as
     /// blind. One miss can be a busy app; the accept-time read adds one more.
     static let blindSamplesNeeded = 2

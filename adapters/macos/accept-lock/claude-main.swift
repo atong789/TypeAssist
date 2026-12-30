@@ -1,4 +1,4 @@
-// Break-it lock on the REAL Claude app (Electron, accessibility tree OFF — the way
+// Break-it lock on a REAL caret-blind Electron app (the Claude app, or Slack with CLAUDE_BUNDLE_ID) (Electron, accessibility tree OFF — the way
 // every user has it). Run via ./claude-lock.sh — never directly.
 //
 // Needs: the Claude app in front, a NEW EMPTY message box focused, hands off the
@@ -15,6 +15,7 @@ guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: b
     print("PRECONDITION: \(bid) is not running"); exit(2)
 }
 let pid = app.processIdentifier
+let appName = app.localizedName ?? bid
 /// Spoken cue so nobody has to stare at the screen (the lock needs hands off).
 func say(_ s: String) {
     print("SAY: \(s)")
@@ -75,7 +76,7 @@ func readBox() -> String? {
 func clearBox() { post(0, flags: .maskCommand); wait(0.15); post(51); wait(0.4) }   // only ever after we typed into an empty box
 func fresh() { clearBox(); guardUnderTest.caretRelocated(); otherSurfaceGuard.caretRelocated(); wait(0.3) }
 
-say("Switch to the Claude app. Click inside a new, empty message box. Then hands off.")
+say("Switch to \(appName). Click inside a new, empty message box. Then hands off.")
 var ready = false
 var lastNag = 0.0
 let deadline = CFAbsoluteTimeGetCurrent() + 180
@@ -96,14 +97,14 @@ while CFAbsoluteTimeGetCurrent() < deadline {
 guard ready else {
     restoreClipboard()
     say("Giving up. I never saw an empty, focused message box. Nothing was typed.")
-    print("PRECONDITION: never saw Claude in front with an empty, focused message box in 3 minutes — nothing was typed")
+    print("PRECONDITION: never saw \(appName) in front with an empty, focused message box in 3 minutes — nothing was typed")
     exit(2)
 }
 let axApp = AXUIElementCreateApplication(pid)
 var manual: CFTypeRef?
 AXUIElementCopyAttributeValue(axApp, "AXManualAccessibility" as CFString, &manual)
-guard (manual as? Bool) != true else { restoreClipboard(); print("PRECONDITION: the accessibility tree is ON for Claude — this lock is for tree OFF"); exit(2) }
-guard AcceptGuard.caret(ofApp: pid) == nil else { restoreClipboard(); print("PRECONDITION: Claude exposes a readable caret here — this lock is for the caret-blind case"); exit(2) }
+guard (manual as? Bool) != true else { restoreClipboard(); print("PRECONDITION: the accessibility tree is ON for \(appName) — this lock is for tree OFF"); exit(2) }
+guard AcceptGuard.caret(ofApp: pid) == nil else { restoreClipboard(); print("PRECONDITION: \(appName) exposes a readable caret here — this lock is for the caret-blind case"); exit(2) }
 print("precondition ok: tree off, caret unreadable")
 say("Box is empty and focused. Typing now. Hands off.")
 
@@ -122,7 +123,7 @@ func deleteCount(_ d: AcceptGuard.Decision) -> Int? {
 let bait = "teh adn thier recieve definately wierd tthink "
 type(bait); wait(0.5)
 let baitBack = readBox()
-verdict(baitBack == bait, "Claude does not autocorrect or rewrite typed words", "typed [\(bait)] read back [\(baitBack ?? "<nil>")]")
+verdict(baitBack == bait, "\(appName) does not autocorrect or rewrite typed words", "typed [\(bait)] read back [\(baitBack ?? "<nil>")]")
 fresh()
 
 // 1. One-word fix: the accept must APPLY (the bug was an abort, no_baseline).
@@ -134,7 +135,7 @@ if let n = deleteCount(d1) {
     wait(0.5)
 }
 let after1 = readBox()
-verdict(after1 == "optimal ", "one-word accept lands in the real Claude app", "\(d1) → box [\(after1 ?? "<nil>")]")
+verdict(after1 == "optimal ", "one-word accept lands in the real \(appName) box", "\(d1) → box [\(after1 ?? "<nil>")]")
 fresh()
 
 // 2. A re-split on the PROVEN blind surface (this app) is PLACED BY COUNT, on the real box.
@@ -149,7 +150,7 @@ if let n = deleteCount(d2) {
 }
 let after2 = readBox()
 verdict(after2 == "xyz that that ",
-        "a re-split is placed by count in the real Claude app", "\(d2) → box [\(after2 ?? "<nil>")]")
+        "a re-split is placed by count in the real \(appName) box", "\(d2) → box [\(after2 ?? "<nil>")]")
 // The offer signal for this surface: NOT withheld (the engine may offer here).
 verdict(guardUnderTest.resplitWithheld() == false, "the engine is not told to withhold re-split offers here", "withheld=\(guardUnderTest.resplitWithheld())")
 fresh()
