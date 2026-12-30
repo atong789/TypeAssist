@@ -328,3 +328,13 @@ deleted everything. **Google Docs was not measured and stays withheld.** So the 
 re-split on every caret-blind surface (`caret_blind_span`) was wider than the evidence: it now
 applies to every blind surface except the Claude app, and the offer is withheld there too.
 Another surface is added only after the same probe is exact on it.
+
+### Slack (same probe, same day)
+
+Slack's message box is caret-blind (the focused element never answers; `AXManualAccessibility`
+is off). The same probe, with leading text, 13 of 13 exact: 4 Backspaces on a plain string (2),
+a single word (3), `xyz tha tthat ` delete 7 → `xyz that that ` (3), `xyz wes tpoint `
+delete 8 → `xyz west point ` (3), and deliberately short deletes of 6 and 5 left exactly one and
+two extra characters (2). Small sample, un-paced Backspaces. Slack was run in a self-DM; a typed
+box in a shared channel sends a typing indicator. Added to `AcceptGuard.provenBlindSurfaces`.
+Docs and every other blind surface stay withheld until they pass the same probe.
