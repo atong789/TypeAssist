@@ -52,10 +52,23 @@ final class EventTap {
         secondsSinceKeyDown: {
             CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
         },
-        frontPid: { NSWorkspace.shared.frontmostApplication?.processIdentifier })
+        frontPid: { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+        frontBundle: { NSWorkspace.shared.frontmostApplication?.bundleIdentifier })
+
+    /// Last EMITTED re-split-surface bit, so it is sent only on a flip.
+    private var lastResplitWithhold: Bool?
+    /// Tell the engine whether re-split offers should be withheld here. Called from
+    /// every caret read (via `onEvidence`) and the heartbeat. Main thread only.
+    func updateResplitSurface() {
+        let w = acceptGuard.resplitWithheld()
+        guard lastResplitWithhold != w else { return }
+        lastResplitWithhold = w
+        FileHandle.standardError.write(Data("RESPLIT_SURFACE withhold=\(w)\n".utf8))
+        bridge.emit(.resplitSurface(withhold: w))
+    }
 
     /// App switch / focus change (reported by SecureFieldMonitor).
-    func caretRelocated() { acceptGuard.caretRelocated() }
+    func caretRelocated() { acceptGuard.caretRelocated(); updateResplitSurface() }
 
     /// Run one checked injection and report what happened. The result is emitted
     /// BEFORE the keys are posted, so the engine is ready for their echo.
@@ -87,6 +100,7 @@ final class EventTap {
     init(bridge: Bridge, secureMonitor: SecureFieldMonitor) {
         self.bridge = bridge
         self.secureMonitor = secureMonitor
+        acceptGuard.onEvidence = { [weak self] in self?.updateResplitSurface() }
     }
 
     func start() -> Bool {

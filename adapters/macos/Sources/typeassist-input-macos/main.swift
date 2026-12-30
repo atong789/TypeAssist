@@ -131,6 +131,7 @@ let heartbeatTimer = CFRunLoopTimerCreateWithHandler(
     // value. Both emit only on a flip.
     secureMonitor.updateInjectionZone()
     secureMonitor.updateWebHost()
+    tap.updateResplitSurface()
 }
 CFRunLoopAddTimer(CFRunLoopGetMain(), heartbeatTimer, .commonModes)
 

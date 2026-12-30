@@ -307,3 +307,24 @@ Docs mis-applied it — same content-blind wall as Steps (a)/(c).
 **Not a commit blocker** (Docs is documented best-effort; the QA-17 fixes are
 correct in native fields, verified in Notes). Logged for the record; folds into
 the same host-scoped-suppression decision parked in Step (b)/(c).
+
+
+## Addendum 2026-12-30 — a re-split by count in the Claude app (measured)
+
+The extra character is **host-specific**. Probe: the production injector
+(`Accessibility.injectCorrection`, keys posted straight to the Claude app's pid) against a
+real, empty, caret-blind message box, the box read back through Select-All / Copy. With text
+before the span so an over-delete would show:
+
+- 4 Backspaces on `abcdefghij ` left `abcdefg` (exact), twice.
+- A single word with leading text (`xyz opitmal `, delete 8) gave `xyz optimal `, three of three.
+- A re-split (`xyz tha tthat `, delete 7, retype `t that `) gave `xyz that that `, two of two.
+- Deleting 6, 5 and 4 instead left exactly one more character each time (`tha t`, `tha tt`,
+  `tha ttt`): the count is exact, with no off-by-one in this app.
+
+Small sample, one phrase for the re-split, un-paced Backspaces (as production sends them).
+Two earlier runs were discarded: the read-back left the box selected, so the first Backspace
+deleted everything. **Google Docs was not measured and stays withheld.** So the refusal of a
+re-split on every caret-blind surface (`caret_blind_span`) was wider than the evidence: it now
+applies to every blind surface except the Claude app, and the offer is withheld there too.
+Another surface is added only after the same probe is exact on it.

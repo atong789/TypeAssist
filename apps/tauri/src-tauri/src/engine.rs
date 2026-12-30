@@ -988,6 +988,7 @@ fn early_drift_hit(
     gate_on: bool,
     boundary: char,
     web_host: Option<bool>,
+    blind_withhold: bool,
 ) -> Option<(correction_engine::EarlyDrift, SpanEdit)> {
     let toks = tokenizer.tokens();
     // The just-sealed token is the last one; its left neighbour is the one before.
@@ -1004,6 +1005,12 @@ fn early_drift_hit(
             } else {
                 correction_engine::DriftReject::SurfaceUnknown
             });
+            None
+        }
+        Ok(_) if blind_withhold => {
+            // A caret-blind surface where a re-split is not known to land by count
+            // (L1 `ResplitSurface`): no bubble that cannot be placed.
+            ledger.note_rejected(correction_engine::DriftReject::BlindSurface);
             None
         }
         Ok(d) => {
@@ -1058,17 +1065,22 @@ fn pair_offer(
     ledger: &mut crate::pair_ledger::PairLedger,
     gate_on: bool,
     web_host: Option<bool>,
+    blind_withhold: bool,
     right_len: usize,
     boundary: char,
     now: u64,
 ) -> Option<(correction_engine::PairDrift, SpanEdit)> {
-    use crate::pair_ledger::{WITHHELD_LATE, WITHHELD_SURFACE, WITHHELD_WEB};
+    use crate::pair_ledger::{WITHHELD_BLIND, WITHHELD_LATE, WITHHELD_SURFACE, WITHHELD_WEB};
     if d.slide == correction_engine::PairSlide::Late {
         ledger.note_withheld(WITHHELD_LATE, now);
         return None;
     }
     if web_host != Some(false) {
         ledger.note_withheld(if web_host.is_some() { WITHHELD_WEB } else { WITHHELD_SURFACE }, now);
+        return None;
+    }
+    if blind_withhold {
+        ledger.note_withheld(WITHHELD_BLIND, now);
         return None;
     }
     if !gate_on {
@@ -4502,6 +4514,12 @@ pub fn spawn<R: Runtime>(
         // TF-08b weld-suppression gate reads the SAME signal as `web_host == Some(true)`
         // (unreported ⇒ `None` ⇒ fire as today, exactly the old `false` default).
         let mut web_host: Option<bool> = None;
+        // L1's latest re-split-surface verdict (`InputEvent::ResplitSurface`): `true` =
+        // the surface is caret-blind and not one where a re-split was measured to land
+        // by count, so space-drift offers (early and pair) are withheld. `false` until
+        // reported and again after a sidecar restart; the helper's accept-time refusal
+        // is the net for anything that slips through.
+        let mut resplit_withhold = false;
         // TF-08 host-scoped suppression: the latest injection dead-zone verdict
         // from L1 (`InputEvent::InjectionZone`). `true` ⇒ the focused field is a
         // place a synthetic correction can't land (Safari web/contenteditable on
@@ -4762,6 +4780,7 @@ pub fn spawn<R: Runtime>(
                         ) {
                             // A new sidecar has not reported its surface yet.
                             web_host = None;
+                        resplit_withhold = false;
                             sidecar_gone = false;
                             last_heartbeat_at = Some(Instant::now());
                         } else {
@@ -4965,6 +4984,12 @@ pub fn spawn<R: Runtime>(
                             tracing::info!("sidecar ready — engine listening");
                             // The surface was reported BEFORE this; keep it.
                             web_host = surface_after(web_host, &parsed);
+                        }
+                        InputEvent::ResplitSurface { withhold } => {
+                            if resplit_withhold != withhold {
+                                resplit_withhold = withhold;
+                                tracing::info!("RESPLIT_SURFACE withhold={withhold}");
+                            }
                         }
                         InputEvent::WebHost { web } => {
                             // Level signal from L1 (re-evaluated on its heartbeat; only a
@@ -5927,6 +5952,7 @@ pub fn spawn<R: Runtime>(
                                                             allow_list.correction_enabled,
                                                             c,
                                                             web_host,
+                                                            resplit_withhold,
                                                         );
                                                         // Obvious pair (`tha nthat` → `than that`): a SEPARATE path from the early-drift
                                                         // check above — its own counters, never its ledger. A few dictionary lookups (about
@@ -5949,6 +5975,7 @@ pub fn spawn<R: Runtime>(
                                                                 &mut bubbles.pair,
                                                                 allow_list.correction_enabled,
                                                                 web_host,
+                                                                resplit_withhold,
                                                                 tok.end - tok.start,
                                                                 c,
                                                                 now_ms(),
@@ -6455,6 +6482,7 @@ pub fn spawn<R: Runtime>(
                     ) {
                         // A new sidecar has not reported its surface yet.
                         web_host = None;
+                        resplit_withhold = false;
                         sidecar_gone = false;
                         // Reset heartbeat clock so the watchdog
                         // doesn't immediately fire on staleness while
@@ -6490,6 +6518,7 @@ pub fn spawn<R: Runtime>(
                     ) {
                         sidecar_gone = false;
                         web_host = None;
+                        resplit_withhold = false;
                         last_heartbeat_at = Some(Instant::now());
                     }
                 }
@@ -6663,6 +6692,7 @@ pub fn spawn<R: Runtime>(
                                     ) {
                                         // A new sidecar has not reported its surface yet.
                                         web_host = None;
+                        resplit_withhold = false;
                                         sidecar_gone = false;
                                         last_heartbeat_at = Some(Instant::now());
                                     }
@@ -7425,6 +7455,7 @@ pub fn spawn<R: Runtime>(
                         ) {
                             // A new sidecar has not reported its surface yet.
                             web_host = None;
+                        resplit_withhold = false;
                             sidecar_gone = false;
                             last_heartbeat_at = Some(Instant::now());
                         }
@@ -8038,7 +8069,7 @@ mod tests {
     fn early_drift_end_to_end_through_the_real_seam() {
         let (t, tok, b) = drift_seal("no tthink ");
         let mut ledger = DriftLedger::default();
-        let (d, edit) = early_drift_hit(&t, &tok, Lexicon::shared(), &mut ledger, true, b, Some(false))
+        let (d, edit) = early_drift_hit(&t, &tok, Lexicon::shared(), &mut ledger, true, b, Some(false), false)
             .expect("no tthink → not think");
         assert_eq!(d.typed_span(), "no tthink");
         assert_eq!(d.target_span(), "not think");
@@ -8064,7 +8095,7 @@ mod tests {
         ] {
             let (t, tok, b) = drift_seal(line);
             let mut ledger = DriftLedger::default();
-            let (d, edit) = early_drift_hit(&t, &tok, Lexicon::shared(), &mut ledger, true, b, Some(false))
+            let (d, edit) = early_drift_hit(&t, &tok, Lexicon::shared(), &mut ledger, true, b, Some(false), false)
                 .unwrap_or_else(|| panic!("{line:?} should re-split"));
             let ps = drift_pending(&d, edit, b, tok.end - tok.start, tok.end, 0);
             let (dc, repl) = immediate_accept_injection(&ps);
@@ -8077,10 +8108,10 @@ mod tests {
         // `no there`: both valid → quiet.
         let (t, tok, b) = drift_seal("no there ");
         let mut ledger = DriftLedger::default();
-        assert!(early_drift_hit(&t, &tok, Lexicon::shared(), &mut ledger, true, b, Some(false)).is_none());
+        assert!(early_drift_hit(&t, &tok, Lexicon::shared(), &mut ledger, true, b, Some(false), false).is_none());
         // `I tthink`: single-letter left.
         let (t, tok, b) = drift_seal("I tthink ");
-        assert!(early_drift_hit(&t, &tok, Lexicon::shared(), &mut ledger, true, b, Some(false)).is_none());
+        assert!(early_drift_hit(&t, &tok, Lexicon::shared(), &mut ledger, true, b, Some(false), false).is_none());
         assert!(ledger.mismatch(false).is_none(), "declines reconcile: checked == Σ rejected");
         // The learned/bold lanes still see `tthink` → `think` untouched.
         let scan = correction_engine::shadow_convergence_scan("tthink", Lexicon::shared(), &MotorMap::new());
@@ -8093,12 +8124,12 @@ mod tests {
         let (t, tok, b) = drift_seal("no tthink ");
         // Native field → fires.
         let mut ledger = DriftLedger::default();
-        assert!(early_drift_hit(&t, &tok, lex, &mut ledger, true, b, Some(false)).is_some());
+        assert!(early_drift_hit(&t, &tok, lex, &mut ledger, true, b, Some(false), false).is_some());
         // Web / contenteditable host (Google Docs, Gmail, any browser tab) → withheld.
         let mut ledger = DriftLedger::default();
-        assert!(early_drift_hit(&t, &tok, lex, &mut ledger, true, b, Some(true)).is_none());
+        assert!(early_drift_hit(&t, &tok, lex, &mut ledger, true, b, Some(true), false).is_none());
         // Surface not yet reported (or sidecar restarted) → fail closed.
-        assert!(early_drift_hit(&t, &tok, lex, &mut ledger, true, b, None).is_none());
+        assert!(early_drift_hit(&t, &tok, lex, &mut ledger, true, b, None, false).is_none());
         assert!(ledger.mismatch(false).is_none(), "withheld offers reconcile as named rejections");
         // The same text with the gate evaluated on a native surface still offers, and
         // the single-word lanes never consult the surface at all.
@@ -8110,7 +8141,7 @@ mod tests {
     fn early_drift_with_the_gate_off_is_counted_and_not_offered() {
         let (t, tok, b) = drift_seal("no tthink ");
         let mut ledger = DriftLedger::default();
-        assert!(early_drift_hit(&t, &tok, Lexicon::shared(), &mut ledger, false, b, Some(false)).is_some());
+        assert!(early_drift_hit(&t, &tok, Lexicon::shared(), &mut ledger, false, b, Some(false), false).is_some());
         assert!(ledger.mismatch(false).is_none(), "gate_off is its own reconciled bucket");
     }
 
@@ -8374,26 +8405,69 @@ mod tests {
         let v = |d: &correction_engine::PairDrift| correction_engine::PairVerdict::Confident(d.clone());
         // 1. offered
         l.note_verdict(&v(&early), now);
-        assert!(pair_offer(&early, &mut l, true, Some(false), rl, b, now).is_some());
+        assert!(pair_offer(&early, &mut l, true, Some(false), false, rl, b, now).is_some());
         l.note_offered(now);
         l.note_ignored(now);
         // 2. Corrections off: counted, not shown
         l.note_verdict(&v(&early), now);
-        assert!(pair_offer(&early, &mut l, false, Some(false), rl, b, now).is_none());
+        assert!(pair_offer(&early, &mut l, false, Some(false), false, rl, b, now).is_none());
         // 3. a web host and an unknown surface: withheld, each by its own label
         l.note_verdict(&v(&early), now);
-        assert!(pair_offer(&early, &mut l, true, Some(true), rl, b, now).is_none());
+        assert!(pair_offer(&early, &mut l, true, Some(true), false, rl, b, now).is_none());
         l.note_verdict(&v(&early), now);
-        assert!(pair_offer(&early, &mut l, true, None, rl, b, now).is_none());
+        assert!(pair_offer(&early, &mut l, true, None, false, rl, b, now).is_none());
         // 4. the Late slide is never offered (see `pair_offer`), even native with the switch on
         l.note_verdict(&v(&late), now);
-        assert!(pair_offer(&late, &mut l, true, Some(false), rll, bl, now).is_none());
+        assert!(pair_offer(&late, &mut l, true, Some(false), false, rll, bl, now).is_none());
         let c = l.session();
         assert_eq!((c.offered, c.gate_off, c.confident, c.confident_late), (1, 1, 5, 1));
         assert_eq!(c.withheld.get("web_host"), Some(&1));
         assert_eq!(c.withheld.get("surface_unknown"), Some(&1));
         assert_eq!(c.withheld.get("late_unverified"), Some(&1));
         assert_eq!(c.mismatch(false), None, "{c:?}");
+    }
+
+    /// A caret-blind surface where a re-split is not known to land by count (L1
+    /// `ResplitSurface { withhold: true }`) gets NO space-drift offer, early or pair, and
+    /// each refusal is counted under its own name so the books still balance. A surface
+    /// that is not withheld (a readable one, or the proven Claude app) still offers.
+    #[test]
+    fn a_blind_unproven_surface_gets_no_space_drift_offer() {
+        use crate::pair_ledger::PairLedger;
+        // early drift
+        let lex = Lexicon::shared();
+        let (t, tok, b) = drift_seal("no tthink ");
+        let mut ledger = DriftLedger::default();
+        assert!(early_drift_hit(&t, &tok, lex, &mut ledger, true, b, Some(false), true).is_none(), "blind + unproven: withheld");
+        assert!(early_drift_hit(&t, &tok, lex, &mut ledger, true, b, Some(false), false).is_some(), "not withheld: offered");
+        assert!(ledger.mismatch(false).is_none(), "the withheld offer reconciles as a named rejection");
+        // pair
+        let now = 1_800_000_000_000;
+        let (early, rl, bp) = pair_seal("tha nthat ");
+        let mut l = PairLedger::default();
+        l.note_verdict(&correction_engine::PairVerdict::Confident(early.clone()), now);
+        assert!(pair_offer(&early, &mut l, true, Some(false), true, rl, bp, now).is_none());
+        l.note_verdict(&correction_engine::PairVerdict::Confident(early.clone()), now);
+        assert!(pair_offer(&early, &mut l, true, Some(false), false, rl, bp, now).is_some());
+        l.note_offered(now);
+        l.note_ignored(now);
+        let c = l.session();
+        assert_eq!(c.withheld.get("blind_surface"), Some(&1));
+        assert_eq!(c.mismatch(false), None, "{c:?}");
+    }
+
+    /// The surface verdict must actually reach both joins and reset with the sidecar
+    /// (source-level: a dropped event arm or an un-passed argument fails here).
+    #[test]
+    fn the_resplit_surface_verdict_reaches_both_joins() {
+        let src = include_str!("engine.rs");
+        let live = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        let flat: String = live.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("InputEvent::ResplitSurface { withhold } => {"), "event arm");
+        assert!(flat.contains("resplit_withhold = withhold;"));
+        assert!(flat.contains("c, web_host, resplit_withhold, );"), "early drift join not given the verdict");
+        assert!(flat.contains("web_host, resplit_withhold, tok.end - tok.start,"), "pair join not given the verdict");
+        assert!(flat.matches("resplit_withhold = false;").count() >= 5, "reset at every sidecar respawn");
     }
 
     /// Accept puts `than that ` where `tha nthat ` was; Esc puts it back. The edit
@@ -8617,7 +8691,7 @@ mod tests {
                 && live.contains("if web_host != Some(web) {\n                                web_host = Some(web);"),
             "L1 web-host signal not consumed"
         );
-        assert!(live.contains("                                                            web_host,\n                                                        );"), "drift join not given the surface verdict");
+        assert!(live.contains("                                                            web_host,\n                                                            resplit_withhold,\n                                                        );"), "drift join not given the surface verdict");
         // Precedence: the drift check runs BEFORE both lanes, and a hit wins the
         // `raw` chain ahead of the learned lane.
         let hit_at = live.find("let drift_hit = early_drift_hit(").expect("drift check present");

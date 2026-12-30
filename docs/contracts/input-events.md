@@ -71,6 +71,14 @@ Emitted on every **deliberate (non-auto-repeat) space keyDown**, carrying the ad
 { "type": "web_host", "web": true }
 ```
 
+### `resplit_surface`
+
+**Space-drift offers on caret-blind surfaces.** `withhold` is `true` when the frontmost surface is **caret-blind** (an Electron/Chromium field with its accessibility tree off: the caret never answers, so a re-split cannot be measured) **and is not one where a re-split was measured to land by count**. The core then makes no space-drift offer (early drift or the obvious pair) there, so no bubble appears that cannot be placed; each withheld offer is counted `blind_surface`. The proven list lives in the helper (`AcceptGuard.provenBlindSurfaces`, by bundle id, one surface at a time, each only after the placement probe came out exact on it: currently the Claude app). It is `true` only on positive evidence (this app has never answered a caret read and at least one read came back empty); a readable surface, an unseen one and a proven one are `false`. A **level** signal, emitted when it flips and re-checked on the heartbeat. Unreported (an older helper, or just after a restart) means no withhold; the helper's accept-time refusal (`caret_blind_span`) is the net. Content-free (Principle #8): a single bool, never the bundle id that decided it.
+
+```json
+{ "type": "resplit_surface", "withhold": true }
+```
+
 ### `inject_result`
 
 The answer to `inject_checked` / `inject_revert`, sent **before** any key is posted. `status` is `applied`, `adjusted` (delete count moved to match a host rewrite), `unverified` (injected on the engine's count with no measurement: a web field, with no `reason`; or a surface that exposes no caret, with `reason` `caret_blind`, for which the core withholds the Esc undo) or `aborted` (`reason` says why: `no_baseline`, `caret_unreadable`, `field_changed`, `selection`, `length_changed`, `caret_blind_span`). Content-free. The core counts nothing as accepted until this arrives.
@@ -123,7 +131,7 @@ Emitted just before the sidecar exits cleanly.
 
 ### `inject_checked`
 
-Replace the just-typed word **only if its on-screen length checks out**. The sidecar measures the characters from the word's start (after the last whitespace) to the caret. `expected_len` = the field still holds what was typed: delete `delete_count`. `alternate_len` = the host already rewrote it to the target: delete `delete_count + alternate_len - expected_len`. Anything else, an unreadable caret, a changed field, a selection or no baseline: inject nothing. `replacement` includes the trailing boundary character. Web fields are injected unchecked and reported `unverified`. A surface whose focused element never answers a caret read (an Electron app with its accessibility tree off) is also injected on the count and reported `unverified` / `caret_blind` — but only after several empty reads and never for an app that has answered one; `span_edit` (default false) marks a re-split, which such a surface refuses (`caret_blind_span`).
+Replace the just-typed word **only if its on-screen length checks out**. The sidecar measures the characters from the word's start (after the last whitespace) to the caret. `expected_len` = the field still holds what was typed: delete `delete_count`. `alternate_len` = the host already rewrote it to the target: delete `delete_count + alternate_len - expected_len`. Anything else, an unreadable caret, a changed field, a selection or no baseline: inject nothing. `replacement` includes the trailing boundary character. Web fields are injected unchecked and reported `unverified`. A surface whose focused element never answers a caret read (an Electron app with its accessibility tree off) is also injected on the count and reported `unverified` / `caret_blind` — but only after several empty reads and never for an app that has answered one; `span_edit` (default false) marks a re-split, which such a surface refuses (`caret_blind_span`) **unless it is one where a re-split was measured to land by count** (`AcceptGuard.provenBlindSurfaces`; currently the Claude app), where it is placed on the count and reported `unverified` / `caret_blind` like a single word. See `resplit_surface`.
 
 ```json
 { "type": "inject_checked", "id": 1, "delete_count": 7, "replacement": "think ", "expected_len": 7, "alternate_len": 6, "span_edit": false }

@@ -74,6 +74,11 @@ enum InputEvent {
     /// and the length-delta test. Level signal, emitted when it flips (re-evaluated
     /// on the heartbeat). Content-free. See `InputEvent::WebHost`.
     case webHost(web: Bool)
+    /// **Re-split surface.** `withhold=true` when the frontmost surface is caret-blind
+    /// and NOT one where a re-split was proven to land by count: the engine then makes
+    /// no space-drift offer there (no bubble that cannot be placed). Level signal,
+    /// emitted when it flips. Content-free: one bool. See `InputEvent::ResplitSurface`.
+    case resplitSurface(withhold: Bool)
     /// What happened to an injection request: "applied" | "adjusted" |
     /// "unverified" | "aborted". Counts and a reason tag only. `unverified` carries
     /// `caret_blind` when the surface exposes no caret (the engine then withholds
@@ -195,6 +200,8 @@ final class Bridge {
             payload = ["type": "injection_zone", "dead": dead]
         case let .webHost(web):
             payload = ["type": "web_host", "web": web]
+        case let .resplitSurface(withhold):
+            payload = ["type": "resplit_surface", "withhold": withhold]
         case let .injectResult(id, status, deleted, reason):
             var p: [String: Any] = [
                 "type": "inject_result", "id": id, "status": status, "deleted": deleted,

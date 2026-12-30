@@ -17,9 +17,10 @@ func caret(_ at: Int) -> AcceptGuard.Caret { .init(element: el, location: at, se
 func desc(_ d: AcceptGuard.Decision) -> String { String(describing: d) }
 
 /// A guard whose caret reads come from `script` (nil = unreadable) and whose pid is `pid`.
-func make(_ script: @escaping () -> AcceptGuard.Caret?, pid: pid_t = 100) -> AcceptGuard {
-    AcceptGuard(readCaret: script, secondsSinceKeyDown: { 10 }, frontPid: { pid })
+func make(_ script: @escaping () -> AcceptGuard.Caret?, pid: pid_t = 100, bundle: String? = nil) -> AcceptGuard {
+    AcceptGuard(readCaret: script, secondsSinceKeyDown: { 10 }, frontPid: { pid }, frontBundle: { bundle })
 }
+let claude = "com.anthropic.claudefordesktop"
 /// Click, then type a word and a space (each seals a baseline attempt), then settle.
 func typeWordAndSpace(_ g: AcceptGuard) {
     g.caretRelocated(); wait(0.15)
@@ -79,6 +80,54 @@ do {
     typeWordAndSpace(g)
     let d = g.checkAccept(delete: 8, expected: 8, alternate: 8)
     check(d == .unverified(delete: 8, reason: "caret_blind"), "a different app is judged on its own reads (\(desc(d)))")
+}
+// 9. A PROVEN blind surface (the Claude app, measured) places a re-split by count...
+do {
+    let g = make({ nil }, bundle: claude)
+    typeWordAndSpace(g)
+    let d = g.checkAccept(delete: 8, expected: 8, alternate: 7, spanEdit: true)
+    check(d == .unverified(delete: 8, reason: "caret_blind"), "proven blind surface, re-split -> placed by count (\(desc(d)))")
+}
+// 10. ...and ANY OTHER blind surface still refuses it (the over-broad gate that shipped the bug).
+do {
+    for other in ["com.tinyspeck.slackmacgap", "com.microsoft.VSCode", "com.google.Chrome", "com.anthropic.claudefordesktop.other"] {
+        let g = make({ nil }, bundle: other)
+        typeWordAndSpace(g)
+        let d = g.checkAccept(delete: 8, expected: 8, alternate: 7, spanEdit: true)
+        check(d == .abort(reason: "caret_blind_span"), "unproven blind surface \(other), re-split -> refused (\(desc(d)))")
+    }
+}
+// 11. The one-word fix is unchanged on a proven surface.
+do {
+    let g = make({ nil }, bundle: claude)
+    typeWordAndSpace(g)
+    let d = g.checkAccept(delete: 8, expected: 8, alternate: 8)
+    check(d == .unverified(delete: 8, reason: "caret_blind"), "proven surface, one word -> unchanged (\(desc(d)))")
+}
+// 12. The OFFER signal: withheld only on positive evidence of a blind, unproven surface.
+do {
+    var seen: [Bool] = []
+    let blind = make({ nil }, bundle: "com.tinyspeck.slackmacgap")
+    blind.onEvidence = { seen.append(blind.resplitWithheld()) }
+    check(blind.resplitWithheld() == false, "no evidence yet -> not withheld")
+    typeWordAndSpace(blind)
+    check(blind.resplitWithheld() == true, "blind, unproven, one empty read -> WITHHELD")
+    check(seen.contains(true), "the signal is raised from the caret read itself (no wait for the heartbeat)")
+    let proven = make({ nil }, bundle: claude); typeWordAndSpace(proven)
+    check(proven.resplitWithheld() == false, "blind but PROVEN (Claude app) -> not withheld")
+    let readable = make({ caret(5) }, bundle: "com.apple.TextEdit"); typeWordAndSpace(readable)
+    check(readable.resplitWithheld() == false, "readable surface -> not withheld")
+    // once a surface has answered, later silence never withholds it
+    var calls = 0
+    let flaky = make({ calls += 1; return calls <= 2 ? caret(5) : nil }, bundle: "com.example.native")
+    typeWordAndSpace(flaky); typeWordAndSpace(flaky)
+    check(flaky.resplitWithheld() == false, "readable once, then silent -> not withheld")
+    // an app switch forgets the evidence
+    var pid: pid_t = 100
+    let sw = AcceptGuard(readCaret: { nil }, secondsSinceKeyDown: { 10 }, frontPid: { pid }, frontBundle: { "com.example.blind" })
+    typeWordAndSpace(sw); check(sw.resplitWithheld() == true, "blind app -> withheld")
+    pid = 200
+    check(sw.resplitWithheld() == false, "a different app starts with no evidence")
 }
 // 8. The Esc revert is never offered an unmeasured pass.
 do {

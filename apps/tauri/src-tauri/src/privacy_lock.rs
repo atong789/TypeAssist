@@ -453,6 +453,8 @@ const SIDECAR_MAY_INTERPOLATE: &[&str] = &[
     "threadID()",
     "type == .tapDisabledByTimeout ? \"timeout\" : \"user-input\"",
     "verdict",
+    // RESPLIT_SURFACE: the one bool the helper sends, never the bundle id that decided it.
+    "w",
 ];
 
 #[test]
