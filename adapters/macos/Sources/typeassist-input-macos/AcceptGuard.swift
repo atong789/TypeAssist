@@ -41,8 +41,19 @@ final class AcceptGuard {
     /// Why an accept was applied without a measurement.
     static let blindReason = "caret_blind"
     /// A re-split replaces a span and Chromium contenteditables are where it came out
-    /// one character too long (QA-15), so it is never applied unmeasured.
+    /// one character too long (QA-15), so it is never applied unmeasured — EXCEPT on a
+    /// surface in `provenBlindSurfaces`, where it was measured and found exact.
     static let blindSpanAbort = "caret_blind_span"
+    /// **The only caret-blind surfaces where a re-split may be placed by count**, by
+    /// bundle id. A surface is added here one at a time, only after the placement probe
+    /// (type a pair, inject the re-split by count with the production injector, read the
+    /// box back, with leading text so an over-delete shows) came out exact on it. The
+    /// Claude app was measured 2026-12-30: delete 7 for `xyz tha tthat ` gave
+    /// `xyz that that `, and each Backspace fewer left exactly one more character.
+    /// Every other blind surface (untested Electron apps, every web surface) stays
+    /// refused here AND withheld at the offer (`resplitWithheld`). The bundle id is
+    /// used for this one decision and never stored or sent.
+    static let provenBlindSurfaces: Set<String> = ["com.anthropic.claudefordesktop"]
     /// Baseline reads in a row that returned nothing before a surface counts as
     /// blind. One miss can be a busy app; the accept-time read adds one more.
     static let blindSamplesNeeded = 2
@@ -59,6 +70,10 @@ final class AcceptGuard {
     /// Seconds since the session last saw a keyDown — catches a key that reached
     /// the app before our tap callback ran.
     private let secondsSinceKeyDown: () -> Double
+    /// The frontmost app's bundle id, asked only to test `provenBlindSurfaces`.
+    private let frontBundle: () -> String?
+    /// Called whenever the blindness evidence may have changed (every caret read).
+    var onEvidence: (() -> Void)?
 
     /// One remembered word start and what has been typed since. Positions and
     /// counts only.
@@ -103,10 +118,12 @@ final class AcceptGuard {
 
     init(readCaret: @escaping () -> Caret?,
          secondsSinceKeyDown: @escaping () -> Double,
-         frontPid: @escaping () -> pid_t? = { nil }) {
+         frontPid: @escaping () -> pid_t? = { nil },
+         frontBundle: @escaping () -> String? = { nil }) {
         self.rawReadCaret = readCaret
         self.secondsSinceKeyDown = secondsSinceKeyDown
         self.frontPid = frontPid
+        self.frontBundle = frontBundle
     }
 
     /// Every caret read goes through here so the blindness evidence stays honest.
@@ -115,7 +132,23 @@ final class AcceptGuard {
         if pid != evidencePid { evidencePid = pid; everReadable = false; emptyReads = 0 }
         let caret = rawReadCaret()
         if caret != nil { everReadable = true; emptyReads = 0 } else { emptyReads += 1 }
+        onEvidence?()
         return caret
+    }
+
+    /// Is the frontmost app one where a re-split was measured to land by count?
+    private var onProvenSurface: Bool { frontBundle().map { Self.provenBlindSurfaces.contains($0) } ?? false }
+
+    /// **Should the engine withhold re-split offers right now?** True only on positive
+    /// evidence of a surface that is blind AND not proven: this app has never answered a
+    /// caret read and at least one read came back empty (one is enough here — it is the
+    /// safe direction, and it lets the signal land before the second word of a pair is
+    /// sealed). A readable surface, an unseen one and a proven blind one are all `false`.
+    /// The accept-time rule below is still the net for anything this misses.
+    func resplitWithheld() -> Bool {
+        let pid = frontPid()
+        if pid != evidencePid { evidencePid = pid; everReadable = false; emptyReads = 0 }
+        return !everReadable && emptyReads >= 1 && !onProvenSurface
     }
 
     /// Blind = this app has NEVER answered a caret read and several reads in a row
@@ -242,8 +275,10 @@ final class AcceptGuard {
             // too) there is nothing to measure: use the engine's count, but never for
             // a re-split. A readable caret with no baseline still aborts.
             if readCaret() == nil && looksBlind {
-                return spanEdit ? .abort(reason: Self.blindSpanAbort)
-                                : .unverified(delete: delete, reason: Self.blindReason)
+                // A re-split is placed by count ONLY on a proven surface; anywhere else
+                // it is refused, exactly as before.
+                return spanEdit && !onProvenSurface ? .abort(reason: Self.blindSpanAbort)
+                                                    : .unverified(delete: delete, reason: Self.blindReason)   // LOCK:proven
             }
             return .abort(reason: "no_baseline")
         }

@@ -147,6 +147,14 @@ pub enum InputEvent {
     /// `false`. Content-free (Principle #8): a single bool, never the app id or
     /// field role that derived it.
     WebHost { web: bool },
+    /// **Re-split surface (space-drift offers).** `withhold = true` when the frontmost
+    /// surface is caret-blind (an Electron/Chromium field with its accessibility tree
+    /// off) and is NOT one where a re-split was measured to land by count. The engine
+    /// then makes no space-drift offer there, so no bubble appears that cannot be
+    /// placed. A **level** signal, emitted when it flips; unreported = no withhold (an
+    /// older helper; the helper's own accept-time refusal is the net). Content-free
+    /// (Principle #8): one bool, never the app id that decided it.
+    ResplitSurface { withhold: bool },
     /// **Outcome of an injection request** ([`OutboundCommand::InjectChecked`] /
     /// [`OutboundCommand::InjectRevert`]). Emitted before the adapter posts any
     /// key. `deleted` is the number of backspaces it is about to post (0 when
@@ -375,6 +383,15 @@ mod tests {
         let e = InputEvent::InjectionZone { dead: true };
         let json = serde_json::to_string(&e).unwrap();
         assert_eq!(json, r#"{"type":"injection_zone","dead":true}"#);
+        let back: InputEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(e, back);
+    }
+
+    #[test]
+    fn resplit_surface_event_round_trips() {
+        let e = InputEvent::ResplitSurface { withhold: true };
+        let json = serde_json::to_string(&e).unwrap();
+        assert_eq!(json, r#"{"type":"resplit_surface","withhold":true}"#);
         let back: InputEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(e, back);
     }

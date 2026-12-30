@@ -217,6 +217,11 @@ pub enum DriftReject {
     /// shown to be a native field — fail closed (garbling text is the one outcome
     /// we refuse). Applied by the engine join.
     SurfaceUnknown,
+    /// The focused surface is caret-blind and not one where a re-split was measured to
+    /// land by count (every Electron app but the Claude app, so far). The helper
+    /// reports it; the offer is withheld so no bubble appears that cannot be placed.
+    /// Applied by the engine join.
+    BlindSurface,
 }
 
 impl DriftReject {
@@ -237,6 +242,7 @@ impl DriftReject {
             Self::StandDown => "stand_down",
             Self::WebHost => "web_host",
             Self::SurfaceUnknown => "surface_unknown",
+            Self::BlindSurface => "blind_surface",
         }
     }
 }

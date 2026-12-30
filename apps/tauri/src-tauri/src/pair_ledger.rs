@@ -33,6 +33,8 @@ pub const WITHHELD_WEB: &str = "web_host";
 pub const WITHHELD_SURFACE: &str = "surface_unknown";
 pub const WITHHELD_LATE: &str = "late_unverified";
 pub const WITHHELD_DEAD_ZONE: &str = "dead_zone";
+/// A caret-blind surface where a re-split is not known to land by count.
+pub const WITHHELD_BLIND: &str = "blind_surface";
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Counts {
